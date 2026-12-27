@@ -35,7 +35,8 @@ A key's id comes from its proof, so no request says which key it is about: the r
     "code": { "id": "MDEyMzQ1Njc4OTo7PD0-Pw", "version": 2, "createdAt": 1764600000000 }
   },
   "givenUp": [],
-  "ended": ["EBESExQVFhcYGRobHB0eHw"]
+  "ended": ["EBESExQVFhcYGRobHB0eHw"],
+  "endedKeys": ["YGFiY2RlZmdoaWprbG1ubw"]
 }
 ```
 
@@ -47,12 +48,18 @@ first. There is no half and no seal in it. A device tells by the `keyId` whether
 end: each is 16 random bytes. **A device remembers the last one it saw. When it isn't there, and there haven't been more
 changes after it than names here, this isn't the server the device knew**: a backup was put in its place, or it is another. A count alone
 wouldn't tell, since others go on changing things on a backup until it has as many. The device goes on with the one it knew if
-that comes back, and takes this one for good after a week.
+that comes back, and takes this one for good after a week; until then it counts only on the copies and the code that the one it
+knew had when it last saw it.
 
 `ended` are copies it had and destroyed, by their ids: the last 64, each from the day its wait would have been over if nobody
 had hurried it. **A device takes a half out of its cloud only for one of these**, or when a copy it has just offered is
 refused. One the server says nothing of stays where it is: this may be another server, or a backup, and that half the good
 one.
+
+`endedKeys` are the keys it had and destroyed, by their ids: the last 64, each from the moment it was. A device whose key is one
+of these knows that the account went on without it. **One whose key is nowhere here, neither among the keys nor among these, is
+in front of a server that never had it**: it keeps its key in use, unless it had only heard of it on another server, or this
+one's came after all it has seen, or its own was a first key and this one's was the account's before.
 
 A device compares `endsAt` with `now`, the server's clock, never with its own.
 

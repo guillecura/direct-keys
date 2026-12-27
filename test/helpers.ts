@@ -34,6 +34,14 @@ const authorize = (req: Request) => {
   return user ? { userId: decodeURIComponent(user), signedInAt: at ? Number(at) : null } : null;
 };
 
+/** Numbers at random that a seed gives again (Mulberry32), within 32 bits all along: past 2^53 they would fall into a short cycle. */
+export const dice = (seed: number) => (): number => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+};
+
 /** What stops a device: thrown at an operation, and at every one after it, as when a phone dies. */
 export class PowerCut extends Error {}
 

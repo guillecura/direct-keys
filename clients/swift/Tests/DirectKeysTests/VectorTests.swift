@@ -138,13 +138,40 @@ final class VectorTests: XCTestCase {
             XCTAssertEqual(Rules.strays(c["halves"] as! [String], copies: c["copies"] as! [String], ended: c["ended"] as! [String]), c["then"] as! [String], text(c, "name"))
         }
         for c in try cases("follow") {
-            let seen = { (of: String) in (c[of] as? [String: Any]).map { Rules.LastSeen(change: $0["change"] as! Int, mark: $0["mark"] as! String, at: $0["at"] as! Int, away: $0["away"] as? Int) } }
+            let seen = { (of: String) in (c[of] as? [String: Any]).map { Rules.LastSeen(change: $0["change"] as! Int, mark: $0["mark"] as! String, at: $0["at"] as! Int, ways: $0["ways"] as! [String], away: $0["away"] as? Int) } }
             let server = c["server"] as! [String: Any]
             let (now, change, marks) = (server["now"] as! Int, server["change"] as! Int, server["marks"] as! [String])
             XCTAssertEqual(Rules.goesOn(seen("seen"), change: change, marks: marks), c["goesOn"] as! Bool, text(c, "name"))
-            XCTAssertEqual(Rules.follow(seen("seen"), now: now, change: change, marks: marks), seen("then"), text(c, "name"))
+            XCTAssertEqual(Rules.follow(seen("seen"), now: now, change: change, marks: marks, ways: server["ways"] as! [String]), seen("then"), text(c, "name"))
+        }
+        for c in try cases("stands") {
+            let key = c["key"] as! [String: Any]
+            let seen = (c["seenAt"] as? Int).map { Rules.LastSeen(change: 3, mark: "m3", at: $0, ways: []) }
+            XCTAssertEqual(Rules.stands(known: key["known"] as? Bool ?? false, first: key["first"] as? Int, seen, since: c["since"] as! Int), c["then"] as! Bool, text(c, "name"))
         }
         for c in try cases("underWay") { XCTAssertEqual(Rules.underWay(c["madeAt"] as! Int, now: c["now"] as! Int), c["then"] as! Bool) }
+    }
+
+    /// vectors/kept.json: what 0.1.0 of each client kept, read by this one, whole; and texts with something in them that can't
+    /// be understood, which is dropped, and never a key.
+    func testWhatAnyClientKeptIsReadForEver() throws {
+        let data = try Data(contentsOf: Self.repository.appendingPathComponent("vectors/kept.json"))
+        let kept = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        func object(_ data: Data) throws -> NSDictionary { try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? NSDictionary) }
+        func read(_ c: [String: Any]) -> Local? { try? JSONDecoder().decode(Local.self, from: Data(text(c, "text").utf8)) }
+        let texts = kept["texts"] as! [[String: Any]]
+        XCTAssertEqual(texts.map { text($0, "from") }, ["TypeScript 0.1.0", "Swift 0.1.0", "Android 0.1.0"])
+        for c in texts { XCTAssertEqual(try object(try JSONEncoder().encode(try XCTUnwrap(read(c)))), try object(Data(text(c, "text").utf8)), text(c, "from")) }
+        for c in kept["others"] as! [[String: Any]] {
+            guard let reads = c["reads"] as? NSDictionary else { XCTAssertNil(read(c), text(c, "what")); continue }
+            XCTAssertEqual(try object(try JSONEncoder().encode(try XCTUnwrap(read(c), text(c, "what")))), reads, text(c, "what"))
+        }
+        // What this client wrote before 0.1.0: the key in the other base64, and the rest as it was then.
+        let root = Format.random(32)
+        let old = #"{"v":1,"current":"AQIDBAUGBwgJCgsMDQ4PEA","keys":[{"id":"AQIDBAUGBwgJCgsMDQ4PEA","root":"\#(root.base64EncodedString())"}],"seen":{"change":4,"at":1764700000000,"code":"EBESExQVFhcYGRobHB0eHw"}}"#
+        let local = try JSONDecoder().decode(Local.self, from: Data(old.utf8))
+        XCTAssertEqual(local.held?.bytes, root)
+        XCTAssertNil(local.seen)
     }
 
     func testBase64URLIsReadOneWayOnly() {

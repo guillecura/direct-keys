@@ -39,7 +39,8 @@ class OlderKey internal constructor(
     val key: RootKey?,
     /**
      * Until when the server can still bring it back (epoch milliseconds, its clock): after that it is gone for good. Null
-     * when it can't, or wasn't asked. With [key] here and no [until], this phone may be the only place that has it.
+     * when it can't, or wasn't asked: with [key] here, this phone may be the only place that has it. Null too for the
+     * server's own key, when it has never heard of the one in use here ([Opened.Open.problem]): nobody has given that one up.
      */
     val until: Long?,
     /** Its half is in this cloud: [DirectKeys.openOlder] opens it. */
@@ -82,7 +83,10 @@ enum class LockedReason(internal val text: String) {
 
 /** What [DirectKeys.open], `restore`, `startOver`, `takeBack` and `openOlder` give back. */
 sealed interface Opened {
-    /** The account's other keys: those here, and those that can still be brought back. The last one given up comes first. */
+    /**
+     * The account's other keys: those here, and those that can still be brought back, the last one given up first. Before them
+     * all, the server's own, when it has never heard of the one in use here.
+     */
     val older: List<OlderKey>
 
     /**
@@ -100,8 +104,9 @@ sealed interface Opened {
         /**
          * What is wrong on the server's side, when something is: `offline`, `unauthorized` (sign in again; the key works
          * meanwhile), any other reason why it couldn't be asked, or `behind`: it isn't where this phone left it, so a backup
-         * was put in its place, or it is another. With [checked] false, that one doesn't know this key: `takeBack(key)`
-         * makes it the account's again.
+         * was put in its place, or it is another. With [checked] false too, that one has never heard of this key, and has
+         * another for the account, the first of [older]. Go on with this one, and don't give the other up without having
+         * opened it: the right server may come back (README, `behind`).
          */
         val problem: String?,
         val personal: Personal,
@@ -211,6 +216,8 @@ class Status internal constructor(
     val givenUp: List<Key>,
     /** Copies it had and destroyed, by their ids: what is left of these in a cloud opens nothing, and can go. */
     val ended: List<String>,
+    /** Keys it had and destroyed, by their ids: a phone that holds one knows that the account went on without it. */
+    val endedKeys: List<String>,
 ) {
     internal val keys: List<Key> get() = listOfNotNull(key) + givenUp
 
@@ -289,6 +296,7 @@ internal fun statusOf(o: JSONObject): Status = Status(
     key = if (!o.has("key")) throw JSONException("no key field") else if (o.isNull("key")) null else keyOf(o.getJSONObject("key")),
     givenUp = o.getJSONArray("givenUp").objects().map(::keyOf),
     ended = o.getJSONArray("ended").texts(),
+    endedKeys = o.getJSONArray("endedKeys").texts(),
 )
 
 private fun keyOf(o: JSONObject) = Status.Key(

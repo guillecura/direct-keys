@@ -45,7 +45,7 @@ function suite(name: string, make: () => KeyStore) {
     const w = world({ store: make() });
     const k = await made();
     const c = await k.copy();
-    assert.deepEqual(await (await w.send(ana(), "GET", "")).json(), { userId: ANA, now: T0, change: 0, key: null, givenUp: [], marks: [], ended: [] });
+    assert.deepEqual(await (await w.send(ana(), "GET", "")).json(), { userId: ANA, now: T0, change: 0, key: null, givenUp: [], marks: [], ended: [], endedKeys: [] });
     const r = await w.send(ana(), "POST", "/key", { proof: k.proof, copy: c.body, code: null, replaces: null });
     assert.equal(r.status, 200);
     const answer = await r.json();
@@ -339,6 +339,37 @@ function suite(name: string, make: () => KeyStore) {
     assert.equal((await ended()).length, 64, "the last ones: it doesn't grow for ever");
     const { change, marks } = await w.server.status(ANA);
     assert.deepEqual([change, marks.length, marks.at(-1)], [1 + 2 + 1 + 69, 64, (await w.store.read(ANA))!.record.marks.at(-1)], "nor do the names of the changes");
+  });
+
+  it("a key that was destroyed is said too, at once and however it went, until somebody who has it brings it back", async () => {
+    const w = world({ store: make() });
+    const keys = await Promise.all(Array.from({ length: 8 }, () => made()));
+    const [k, k2] = [keys[0]!, keys[1]!];
+    const ended = async () => (await w.server.status(ANA)).endedKeys;
+    const put = async (i: number, replaces: number | null) =>
+      assert.equal((await w.send(ana(w.clock.now), "POST", "/key", { proof: keys[i]!.proof, replaces: replaces === null ? null : keys[replaces]!.keyId })).status, 200);
+    await put(0, null);
+    w.clock.now += DAY;
+    await put(1, 0);
+    assert.deepEqual(await ended(), [], "one given up can still be brought back");
+    w.clock.now += 30 * DAY;
+    assert.deepEqual(await ended(), [k.keyId], "its month is over, swept or not");
+    w.clock.now += MINUTE;
+    assert.equal(await w.server.prune(), 1);
+    assert.deepEqual((await w.store.read(ANA))!.record.endedKeys, [{ id: k.keyId, at: T0 + 31 * DAY }]);
+    // By who holds it, before its time.
+    await put(2, 1);
+    assert.equal((await w.send(ana(), "POST", "/copies", { proof: keys[2]!.proof, version: 2, copy: (await keys[2]!.copy(2)).body, end: [], drop: [k2.proof] })).status, 200);
+    assert.deepEqual(await ended(), [k.keyId, k2.keyId]);
+    // Brought back by a phone that has it, it isn't gone; and it is once more when its time comes again.
+    await put(0, 2);
+    assert.deepEqual(await ended(), [k2.keyId]);
+    // Pushed out by others.
+    for (let i = 3; i < 8; i += 1) await put(i, i === 3 ? 0 : i - 1);
+    const [one, other, ...none] = await ended();
+    assert.deepEqual([one, keys.slice(2, 7).some((x) => x.keyId === other) || other === k.keyId, none], [k2.keyId, true, []], "one that was the account's for a moment");
+    await w.server.deleteUser(ANA);
+    assert.deepEqual((await w.store.read(ANA))!.record.endedKeys, [], "nothing is left of an account that was deleted");
   });
 
   it("copies are bounded: the one used longest ago waits to go, and past twice as many no more are taken", async () => {

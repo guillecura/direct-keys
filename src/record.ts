@@ -80,6 +80,11 @@ export interface KeyRecord {
    * backup that has the copy may still be put in this one's place.
    */
   ended: { id: string; at: number }[];
+  /**
+   * The keys that were destroyed, by their ids, the last 64, and when: a device that holds one of these knows that the
+   * account went on without it, and doesn't take this server for one that never had it.
+   */
+  endedKeys: { id: string; at: number }[];
   /** The account was deleted: nothing of it is left, and for a day nothing is taken from a session from before (a token still alive). */
   deletedAt: number | null;
 }
@@ -115,29 +120,37 @@ export type Refusal =
 export type Change = { ok: true; record: KeyRecord | null } | { ok: false; reason: Refusal };
 
 const MAX_GIVEN_UP = 5;
-/** How many changes a record has the names of, and how many destroyed copies the ids. */
+/** How many changes a record has the names of, and how many destroyed copies and keys the ids. */
 export const REMEMBERED = 64;
 const DAY = 86_400_000;
 /** How long a deleted account's record says so: longer than any access token of its sessions lasts. */
 export const GONE_MS = DAY;
 
-export const emptyRecord = (): KeyRecord => ({ v: 1, change: 0, marks: [], keys: [], ended: [], deletedAt: null });
+export const emptyRecord = (): KeyRecord => ({ v: 1, change: 0, marks: [], keys: [], ended: [], endedKeys: [], deletedAt: null });
 export const currentKey = (r: KeyRecord): StoredKey | null => r.keys.find((k) => k.endsAt === null) ?? null;
 
 const refuse = (reason: Refusal): Change => ({ ok: false, reason });
 const done: Change = { ok: true, record: null };
 /**
- * The record with these keys. A copy that was there and isn't any more was destroyed, however it went, and is remembered as
- * such; one that wasn't waiting to go is told of from `until` on.
+ * The record with these keys. A copy or a key that was there and isn't any more was destroyed, however it went, and is
+ * remembered as such. A copy that wasn't waiting to go is told of once the wait it would have had is over; a key at once,
+ * since no device takes anything away for it.
  */
-function keeping(r: KeyRecord, keys: StoredKey[], until: number): KeyRecord {
-  const left = new Set(keys.flatMap((k) => k.copies.map((c) => c.id)));
-  const gone = r.keys.flatMap((k) => k.copies.filter((c) => !left.has(c.id)).map((c) => ({ id: c.id, at: Math.min(c.endsAt ?? until, k.endsAt ?? until) })));
-  return { ...r, keys, ended: [...r.ended, ...gone].slice(-REMEMBERED) };
+function keeping(r: KeyRecord, keys: StoredKey[], now: number, graceMs = 0): KeyRecord {
+  const [there, left] = [new Set(keys.map((k) => k.keyId)), new Set(keys.flatMap((k) => k.copies.map((c) => c.id)))];
+  const until = now + graceMs;
+  const ended = r.keys.flatMap((k) => k.copies.filter((c) => !left.has(c.id)).map((c) => ({ id: c.id, at: Math.min(c.endsAt ?? until, k.endsAt ?? until) })));
+  const endedKeys = r.keys.filter((k) => !there.has(k.keyId)).map((k) => ({ id: k.keyId, at: Math.min(k.endsAt ?? now, now) }));
+  return {
+    ...r, keys,
+    ended: [...r.ended, ...ended].slice(-REMEMBERED),
+    // One that a device had, and brought back, isn't gone.
+    endedKeys: [...r.endedKeys.filter((k) => !there.has(k.id)), ...endedKeys].slice(-REMEMBERED),
+  };
 }
 const named = (r: KeyRecord, mark: string) => [...r.marks, mark].slice(-REMEMBERED);
 const changed = (r: KeyRecord, keys: StoredKey[], t: Terms): Change => ({
-  ok: true, record: { ...keeping(r, keys, t.now + t.graceMs), change: r.change + 1, marks: named(r, t.mark) },
+  ok: true, record: { ...keeping(r, keys, t.now, t.graceMs), change: r.change + 1, marks: named(r, t.mark) },
 });
 const past = (endsAt: number | null, now: number) => endsAt !== null && endsAt <= now;
 
@@ -323,7 +336,10 @@ export function markUsed(r: KeyRecord, a: Asked, now: number): Change {
 /** The account is deleted: every half B, seal and code gone, and a note that it was, for a day. */
 export const deleted = (r: KeyRecord, t: Pick<Terms, "now" | "mark">): KeyRecord => ({ ...emptyRecord(), change: r.change + 1, marks: named(r, t.mark), deletedAt: t.now });
 
-/** A record read back from a database. Throws for one this version can't read: it is never taken as "no key". */
+/**
+ * A record read back from a database. Throws for one this version can't read: it is never taken as "no key". What isn't a
+ * key and isn't there, or isn't what it should be, is dropped instead: the devices hear it again.
+ */
 export function parseRecord(text: string): KeyRecord {
   let r: KeyRecord | null = null;
   try {
@@ -331,6 +347,7 @@ export function parseRecord(text: string): KeyRecord {
   } catch {
     // Thrown below, without the parser's own message: it may quote what it was reading, and that has half B.
   }
-  if (r?.v !== 1 || !Array.isArray(r.keys) || !Array.isArray(r.marks) || !Array.isArray(r.ended) || !Number.isSafeInteger(r.change)) throw new Error("a direct-keys record this version can't read");
-  return r;
+  if (r?.v !== 1 || !Array.isArray(r.keys) || !Number.isSafeInteger(r.change)) throw new Error("a direct-keys record this version can't read");
+  const list = <T>(v: T[]): T[] => (Array.isArray(v) ? v : []);
+  return { ...r, marks: list(r.marks), ended: list(r.ended), endedKeys: list(r.endedKeys) };
 }

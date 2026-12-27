@@ -139,11 +139,10 @@ class DirectKeys internal constructor(
                 .put("sealed", Format.sealWithCode(root, draft.symbols, at))
             val body = JSONObject().put("proof", proof(root)).put("version", at.version).put("code", code)
             // Written down first: if no answer comes, the app says it couldn't, and nobody knows what the person keeps.
-            save(local.on(key.keyId) { it.copy(asked = (it.asked + at.id).takeLast(8)) })
+            save(local.on(key.keyId) { it.copy(asked = (it.asked + at.id).takeLast(MAX_UNANSWERED)) })
             try {
                 val status = post("/code", body) { answer -> checked(statusOf(answer.getJSONObject("status"))) }
-                val after = load().onPaper(key.keyId, at.id, status.key?.code?.createdAt ?: status.now, status)
-                save(after.copy(seen = Rules.follow(after.seen, status.now, status.change, status.marks)))
+                save(load().onPaper(key.keyId, at.id, status.key?.code?.createdAt ?: status.now, status).following(status))
                 break
             } catch (e: DirectKeysException) {
                 if (e.reason != "conflict" || attempt == TRIES) throw e
@@ -201,12 +200,12 @@ class DirectKeys internal constructor(
             val was = if (local.root(id) == null) Opened.How.ADOPTED else Opened.How.HERE
             val current = status.key
             if (current?.keyId == id) {
-                asIs(save(local.using(id, root)), status)
+                asIs(save(local.choosing(id, root)), status)
             } else if (current != null && status.givenUp.any { it.keyId == id }) {
                 // It comes back as it was, with its copies and its code.
                 val body = JSONObject().put("proof", proof(root)).put("copy", JSONObject.NULL).put("replaces", current.keyId)
                 val after = post("/key", body) { checked(statusOf(it.getJSONObject("status"))) }
-                ready(save(local.using(id, root)), after, was)
+                ready(save(local.choosing(id, root)), after, was)
             } else {
                 val made = makeKey(local, status, root, brought = true, replaces = current?.keyId)
                 ready(made.local, made.status, was)
@@ -214,11 +213,12 @@ class DirectKeys internal constructor(
         })
     }
 
-    /** Opens the keys given up whose half is in this cloud, and answers as [open] does, with them in `older`. */
+    /** Opens the keys in `older` whose half is in this cloud, and answers as [open] does, with them there. */
     suspend fun openOlder(): Opened {
         val work: Work = { before, status ->
             var local = before
-            val wanted = halves(status).fitting.filter { half -> half.keyId != status.key?.keyId && local.root(half.keyId) == null }
+            val fitting = halves(status).fitting
+            val wanted = before.others(status).filter { before.root(it.keyId) == null }.flatMap { key -> fitting.filter { it.keyId == key.keyId } }
             if (wanted.isNotEmpty()) {
                 for (key in release(wanted)) local = local.with(key.id, key.root)
                 save(local)
@@ -233,9 +233,9 @@ class DirectKeys internal constructor(
 
     /**
      * Takes the key off this phone (a sign-out), unless it would be the last to have one: only the account's key, with a
-     * copy in use whose half is in this cloud or with its recovery code, can be had again, and not by one made while the
-     * server isn't the one this phone knew (`behind`). **Look at the answer**: it may have done nothing. [evenIfLast] does it
-     * all the same.
+     * copy in use whose half is in this cloud or with its recovery code, can be had again. While the server isn't the one
+     * this phone knew (`behind`), it counts only on those that that one had. **Look at the answer**: it may have done nothing.
+     * [evenIfLast] does it all the same.
      */
     suspend fun forget(evenIfLast: Boolean = false): Forgotten = alone {
         val last = if (evenIfLast) null else lost()
@@ -253,13 +253,13 @@ class DirectKeys internal constructor(
             return emptyList()
         }
         val found = halves(status)
-        // A way back that ends is no way back: neither a copy that waits to go, nor a key that was given up. Nor is one made on a
-        // server that isn't the one this phone knew: it goes with it if that one comes back.
+        // A way back that ends is no way back: neither a copy that waits to go, nor a key that was given up. Nor is one that
+        // wasn't on the server this phone knew when it last saw it: it goes with this one if that one comes back.
         val key = status.key
-        val stays = { madeAt: Long -> !local.behind(status) || (madeAt <= local.seen!!.at && madeAt < (local.seen.away ?: status.now)) }
+        val stays = { id: String -> !local.behind(status) || id in local.seen!!.ways }
         val again = key != null && (
-            (local.hasCode(key, status) && stays(key.code!!.createdAt)) ||
-                key.copies.any { copy -> copy.endsAt == null && stays(copy.createdAt) && found.fitting.any { it.id == copy.id } }
+            (local.hasCode(key, status) && stays(key.code!!.id)) ||
+                key.copies.any { copy -> copy.endsAt == null && stays(copy.id) && found.fitting.any { it.id == copy.id } }
             )
         val lost = local.keys.filter { !it.unused && !(again && it.id == key?.keyId) }.map { it.id }
         return if (lost.isEmpty()) null else if (found.seen == Rules.Halves.Unreadable && lost == listOf(key?.keyId)) emptyList() else lost
@@ -506,7 +506,7 @@ class DirectKeys internal constructor(
             }
             throw e
         }
-        return Known(save(local.using(making.keyId, root).copy(making = null)), status)
+        return Known(save(local.made(making, root).copy(making = null)), status)
     }
 
     private suspend fun makeKey(local: Local, status: Status, root: ByteArray, brought: Boolean, replaces: String?): Known {
@@ -612,12 +612,12 @@ class DirectKeys internal constructor(
 
     private suspend fun settleKey(local: Local, status: Status, m: Making.Key): Known {
         val root = fromBase64Url(m.root, Format.KEY_BYTES)!!
-        if (status.keys.any { it.keyId == m.keyId }) {
+        val there = status.keys.firstOrNull { it.keyId == m.keyId }
+        if (there != null) {
             // It got there, and only the answer was lost: from here on the key is this phone's, and its copy is proven like
             // any other. Or another phone brought the same key first, and the copy isn't there: one is added later.
-            val own = status.key?.keyId == m.keyId
-            val making = if (own && m.made != null) Making.Copy(m.keyId, m.made) else null
-            return Known(save(local.with(m.keyId, root).copy(current = if (own) m.keyId else null, making = making)), status)
+            if (there != status.key) return Known(save(local.with(m.keyId, root).copy(current = null, making = null)), status)
+            return Known(save(local.made(m, root).copy(making = m.made?.let { Making.Copy(m.keyId, it) })), status)
         }
         if (m.replaces == null && status.key == null) return commitKey(local, m)
         // Another phone's first key got there before this one, which can't any more. Or this was a start over that hasn't
@@ -629,9 +629,12 @@ class DirectKeys internal constructor(
 
     // MARK: What is said to the app
 
-    /** The account's other keys: those the server can still bring back, the last one given up first, and those only this phone has. */
+    /**
+     * The account's other keys: its own on a server that has forgotten the one in use here; those the server can still bring
+     * back, the last one given up first; and those only this phone has.
+     */
     private fun olderOf(local: Local, status: Status?, found: Found?): List<OlderKey> {
-        val there = status?.givenUp.orEmpty().filter { it.keyId != local.current }
+        val there = status?.let { local.others(it) }.orEmpty()
         val here = local.keys.filter { key -> key.id != local.current && !key.unused && there.none { it.keyId == key.id } }.reversed()
         return there.map { key ->
             OlderKey(key.keyId, local.key(key.keyId), until = key.endsAt, half = found?.fitting?.any { it.keyId == key.keyId } == true, code = status != null && local.hasCode(key, status))
@@ -738,7 +741,7 @@ class DirectKeys internal constructor(
             if (adopt != null && local.root(adopt.id) == null) local = save(local.with(adopt.id, adopt.root))
             return Opened.Open(
                 using, Opened.How.HERE, checked = false, problem = BEHIND, personal = if (cloud == null) Opened.Personal.NONE else Opened.Personal.UNKNOWN, personalProblem = null,
-                code = null, older = olderOf(local, status, null),
+                code = null, older = olderOf(local, status, halves(status)),
             )
         }
         // The account's key may be an earlier one here: another phone took it back, or the server was another for a while.
@@ -890,6 +893,9 @@ class DirectKeys internal constructor(
 
         /** What one release may ask for. */
         private const val MAX_ASKED = 8
+
+        /** Codes sent and never answered that a phone remembers of a key. */
+        private const val MAX_UNANSWERED = 64
 
         private const val DAY_MS = 86_400_000L
 

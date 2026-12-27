@@ -18,8 +18,9 @@ import {
   accountTag, appKey, checkOf, codeProof, halfProof, isId, isUserId, isVersion, KEY_BYTES, keyId, newId, newKey, openWithCode, openWithHalves,
   readHalf, rootProof, sealWithCode, sealWithHalves, writeHalf, type Half,
 } from "./format.ts";
+import { EMPTY, readLocal, type HeldKey, type Local, type MadeCopy, type MakingCopy, type MakingKey } from "./local.ts";
 import type { PersonalStore } from "./personal.ts";
-import { copyStep, follow, goesOn, step, strays, underWay, type HalvesSeen, type LastSeen, type LockedReason } from "./rules.ts";
+import { copyStep, follow, goesOn, stands, step, strays, underWay, type HalvesSeen, type LockedReason } from "./rules.ts";
 import type { KeyStatus, Status } from "./server.ts";
 
 export { readCode, type CodeProblem } from "./code.ts";
@@ -110,8 +111,9 @@ export interface OlderKey {
   /** The key itself, when this device has it: to open what it sealed, or to make it the account's again (`takeBack`). */
   key: RootKey | null;
   /**
-   * Until when the server can still bring it back (milliseconds, its clock): after that it is gone for good. Null when
-   * it can't, or wasn't asked. With `key` here and no `until`, this device may be the only place that has it.
+   * Until when the server can still bring it back (milliseconds, its clock): after that it is gone for good. Null when it
+   * can't, or wasn't asked: with `key` here, this device may be the only place that has it. Null too for the server's own
+   * key, when it has never heard of the one in use here (`problem`, below): nobody has given that one up.
    */
   until: number | null;
   /** Its half is in this cloud: `openOlder()` opens it. */
@@ -134,8 +136,9 @@ export type Opened =
       /**
        * What is wrong on the server's side, when something is: `offline`, `unauthorized` (sign in again; the key works
        * meanwhile), any other reason why it couldn't be asked, or `behind`: it isn't where this device left it, so a
-       * backup was put in its place, or it is another. With `checked` false, that one doesn't know this key:
-       * `takeBack(key)` makes it the account's again.
+       * backup was put in its place, or it is another. With `checked` false too, that one has never heard of this key, and
+       * has another for the account, the first of `older`. Go on with this one, and don't give the other up without having
+       * opened it: the right server may come back (README, `behind`).
        */
       problem: string | null;
       personal: Personal;
@@ -147,7 +150,10 @@ export type Opened =
        * knows.
        */
       code: boolean | null;
-      /** The account's other keys: those here, and those that can still be brought back. The last one given up comes first. */
+      /**
+       * The account's other keys: those here, and those that can still be brought back, the last one given up first. Before
+       * them all, the server's own, when it has never heard of the one in use here.
+       */
       older: OlderKey[];
       /**
        * When the key was on this device, it is handed over at once and the server and the cloud are asked meanwhile: this
@@ -260,15 +266,15 @@ export interface Keys {
    * app's own 32 random bytes.
    */
   takeBack(key: Pick<RootKey, "bytes">): Promise<Opened>;
-  /** Opens the keys given up whose half is in this cloud, and answers as `open()` does, with them in `older`. */
+  /** Opens the keys in `older` whose half is in this cloud, and answers as `open()` does, with them there. */
   openOlder(): Promise<Opened>;
   /** What the server has: the copies and where their halves are, the recovery code's date. */
   status(): Promise<Status>;
   /**
    * Takes the key off this device (a sign-out), unless it would be the last to have one: only the account's key, with a
-   * copy in use whose half is in this cloud or with its recovery code, can be had again, and not by one made while the
-   * server isn't the one this device knew (`behind`). **Look at the answer**: it may have done nothing. `evenIfLast` does
-   * it all the same.
+   * copy in use whose half is in this cloud or with its recovery code, can be had again. While the server isn't the one
+   * this device knew (`behind`), it counts only on those that that one had. **Look at the answer**: it may have done
+   * nothing. `evenIfLast` does it all the same.
    */
   forget(o?: { evenIfLast?: boolean }): Promise<Forgotten>;
   /**
@@ -284,44 +290,6 @@ export interface Keys {
   erase(o: { confirmed: boolean }): Promise<void>;
 }
 
-/** What a device sends of a copy it made, with the entry for the person's cloud. */
-interface MadeCopy {
-  id: string;
-  version: number;
-  place: string;
-  entry: string;
-  half: string;
-  proof: string;
-  sealed: string;
-}
-
-/** Something under way, written down before it starts, so a device that stops halfway goes on with the same one. */
-type Making =
-  | { what: "key"; keyId: string; root: string; brought: boolean; replaces: string | null; copy: MadeCopy | null }
-  | { what: "copy"; keyId: string; copy: MadeCopy };
-
-/** A key as this device keeps it. */
-interface HeldKey {
-  id: string;
-  root: string;
-  /** The newest recovery code of it that this device has heard of: when it was made (the server's clock), and the name of the last change then. */
-  code?: { id: string; at: number; mark: string };
-  /** Codes this device sent, and never heard whether they were taken: nobody knows if they are on the person's paper. */
-  asked?: string[];
-  /** Made for a request the server never answered. It sealed nothing, and is kept in case that got there. */
-  unused?: true;
-}
-
-interface Local {
-  v: 1;
-  /** The account's key as this device last knew it; null when the account moved to one it can't open. */
-  current: string | null;
-  keys: HeldKey[];
-  making: Making | null;
-  /** The last this device saw of the server it knows. */
-  seen: LastSeen | null;
-}
-
 interface Known {
   local: Local;
   status: Status;
@@ -335,12 +303,13 @@ interface Ending {
   drop: string[];
 }
 
-const EMPTY: Local = { v: 1, current: null, keys: [], making: null, seen: null };
 const NOTHING: Ending = { end: [], when: "later", drop: [] };
 /** Tries at a change another device got ahead of. */
 const TRIES = 4;
 /** What one release may ask for. */
 const MAX_ASKED = 8;
+/** Codes sent and never answered that a device remembers of a key. */
+const MAX_UNANSWERED = 64;
 const DAY = 86_400_000;
 
 const isNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
@@ -356,7 +325,7 @@ function readStatus(v: unknown): Status {
       && !!list(x.copies)?.every((c) => isId(c.id) && isVersion(c.version) && isNumber(c.createdAt) && fromB64url(c.check, 32) !== null && (c.endsAt === null || isNumber(c.endsAt)))
       && (x.code === null || (isId(x.code?.id) && isVersion(x.code.version) && isNumber(x.code.createdAt)));
   };
-  if (!s || typeof s !== "object" || typeof s.userId !== "string" || !isNumber(s.now) || !isNumber(s.change) || !(s.key === null || key(s.key)) || !list(s.givenUp)?.every(key) || !Array.isArray(s.marks) || !Array.isArray(s.ended)) {
+  if (!s || typeof s !== "object" || typeof s.userId !== "string" || !isNumber(s.now) || !isNumber(s.change) || !(s.key === null || key(s.key)) || !list(s.givenUp)?.every(key) || !Array.isArray(s.marks) || !Array.isArray(s.ended) || !Array.isArray(s.endedKeys)) {
     throw new KeysError("bad_response", { message: "the answer isn't a direct-keys server's" });
   }
   return s;
@@ -398,14 +367,9 @@ export function createKeys(o: KeysOptions): Keys {
     } catch (cause) {
       throw new KeysError("storage_failed", { message: "this device's key can't be read now", cause });
     }
-    if (text === null) return EMPTY;
-    try {
-      const l = JSON.parse(text) as Local;
-      if (l.v === 1 && Array.isArray(l.keys) && l.keys.every((k) => isId(k.id) && fromB64url(k.root, KEY_BYTES))) return l;
-    } catch {
-      // Below: never taken as "no key", nor written over.
-    }
-    throw new KeysError("storage_failed", { message: "this device's key was written by another version, or is damaged" });
+    const l = text === null ? EMPTY : readLocal(text);
+    if (!l) throw new KeysError("storage_failed", { message: "this device's key was written by another version, or is damaged" });
+    return l;
   };
   const save = async (l: Local): Promise<Local> => {
     try {
@@ -432,6 +396,8 @@ export function createKeys(o: KeysOptions): Keys {
   };
   /** The same, and it is the account's. */
   const using = (l: Local, id: string, root: Bytes): Local => ({ ...withKey(l, id, root), current: id });
+  /** The same, by what the person did on this device: it is the account's, whatever a server that never heard of it shows. */
+  const choosing = (l: Local, id: string, root: Bytes): Local => onKey(using(l, id, root), id, ({ first: _, ...k }) => ({ ...k, known: true }));
 
   // MARK: The server
 
@@ -472,12 +438,15 @@ export function createKeys(o: KeysOptions): Keys {
   /** It doesn't go on from what this device saw: a backup took its place, or another server. */
   const behind = (l: Local, s: Status) => !goesOn(l.seen, s);
   /**
-   * The key in use here is nowhere on the server, which has had the one it shows since before this device last looked: it
-   * was given this one, and lost it. So the account's key is still this one, and nothing is done with a server that
-   * doesn't know.
+   * The key in use here is nowhere on the server, which never had it, or lost it (`stands`): so the account's key is still
+   * this one, and nothing is done with a server that doesn't know.
    */
-  const forgotten = (l: Local, s: Status) =>
-    held(l) !== null && l.seen !== null && s.key !== null && s.key.since <= l.seen.at && !keysOf(s).some((k) => k.keyId === l.current);
+  const forgotten = (l: Local, s: Status): boolean => {
+    const mine = held(l);
+    return mine !== null && s.key !== null && !keysOf(s).some((k) => k.keyId === mine.id) && !s.endedKeys.includes(mine.id) && stands(mine, l.seen, s.key.since);
+  };
+  /** The server's keys that aren't the one in use here: those given up, and first of all its own when it has forgotten this one. */
+  const others = (l: Local, s: Status): KeyStatus[] => (forgotten(l, s) ? keysOf(s) : s.givenUp).filter((k) => k.keyId !== l.current);
   /**
    * Whether the recovery code the server has of that key is one the person has on paper: the last this device has heard of,
    * or one that came after it, there or by the clock. A server that went back may show one that was replaced; and one this
@@ -492,14 +461,26 @@ export function createKeys(o: KeysOptions): Keys {
   const codeHeard = (l: Local): boolean | null => (held(l)?.code ? true : l.seen ? false : null);
   /** The person has this one: they saved it here, or just typed it. */
   const onPaper = (l: Local, s: Status, key: string, { id, createdAt: at }: { id: string; createdAt: number }): Local =>
-    onKey(l, key, (k) => ({ ...k, code: { id, at, mark: s.marks.at(-1) ?? "" }, ...(k.asked ? { asked: k.asked.filter((x) => x !== id) } : {}) }));
-  /** What the server says, remembered when there is news: the newest code of each key this device has, and how far it has got. */
+    onKey(l, key, ({ asked = [], ...k }) => {
+      const others = asked.filter((x) => x !== id);
+      return { ...k, code: { id, at, mark: s.marks.at(-1) ?? "" }, ...(others.length ? { asked: others } : {}) };
+    });
+  /** The last this device saw of the server it knows, after hearing this one. */
+  const lastSeen = (l: Local, s: Status) =>
+    follow(l.seen, { ...s, ways: s.key ? [...(s.key.code ? [s.key.code.id] : []), ...s.key.copies.filter((c) => c.endsAt === null).map((c) => c.id)] : [] });
+  /**
+   * What the server says, remembered when there is news: how far it has got, the newest code of each key this device has, and
+   * which one is the account's, if this is the server it knows; and since when, if that is the first the account has had there.
+   */
   const told = async (l: Local, s: Status): Promise<Local> => {
     if (!l.keys.length) return l;
+    const seen = lastSeen(l, s);
     const news = keysOf(s).filter((k) => l.keys.some((x) => x.id === k.keyId && x.code?.id !== k.code?.id) && hasCode(l, s, k));
-    const seen = follow(l.seen, s);
-    if (seen === l.seen && !news.length) return l;
-    return save({ ...news.reduce((next, k) => onPaper(next, s, k.keyId, k.code!), l), seen });
+    const own = goesOn(seen, s) ? l.keys.find((k) => k.id === s.key?.keyId && !k.known) : undefined;
+    if (seen === l.seen && !news.length && !own) return l;
+    const next = news.reduce((x, k) => onPaper(x, s, k.keyId, k.code!), l);
+    const first = s.givenUp.length + s.endedKeys.length === 0 ? { first: s.key?.since } : {};
+    return save({ ...(own ? onKey(next, own.id, (k) => ({ ...k, known: true, ...first })) : next), seen });
   };
 
   // MARK: The person's cloud
@@ -617,7 +598,7 @@ export function createKeys(o: KeysOptions): Keys {
    * Only called while the server doesn't have the key.
    */
   const commitKey = async (l: Local): Promise<Known> => {
-    let m = l.making as Extract<Making, { what: "key" }>;
+    let m = l.making as MakingKey;
     const root = fromB64url(m.root, KEY_BYTES)!;
     if (m.copy && (await place(m.copy)).at !== "there") {
       // Nowhere to put it now: the key goes without a copy, and one is added right after, or at the next start.
@@ -637,7 +618,7 @@ export function createKeys(o: KeysOptions): Keys {
     }
     if (m.copy) await prove(answer.copy, m.copy, m.keyId, root);
     const status = checked(answer.status);
-    return { local: await save({ ...using(l, m.keyId, root), making: null }), status };
+    return { local: await save({ ...(m.replaces === null ? using : choosing)(l, m.keyId, root), making: null }), status };
   };
 
   const makeKey = async (l: Local, s: Status, root: Bytes, k: { brought: boolean; replaces: string | null }): Promise<Known> => {
@@ -648,7 +629,7 @@ export function createKeys(o: KeysOptions): Keys {
 
   /** The copy being made, taken to the server. Sent twice, it is answered the same: what the server kept, to be proven. */
   const commitCopy = async (l: Local, ending: Ending): Promise<Known> => {
-    const m = l.making as Extract<Making, { what: "copy" }>;
+    const m = l.making as MakingCopy;
     const root = rootOf(l, m.keyId)!;
     const { at, why } = await place(m.copy);
     if (at !== "there") {
@@ -712,8 +693,9 @@ export function createKeys(o: KeysOptions): Keys {
         if (there) {
           // It got there, and only the answer was lost: from here on the key is this device's, and its copy is proven
           // like any other. Or another device brought the same key first, and the copy isn't there: one is added later.
-          const own = there === s.key;
-          l = await save({ ...withKey(l, m.keyId, root), current: own ? m.keyId : null, making: own && m.copy ? { what: "copy", keyId: m.keyId, copy: m.copy } : null });
+          l = there === s.key
+            ? await save({ ...(m.replaces === null ? using : choosing)(l, m.keyId, root), making: m.copy && { what: "copy", keyId: m.keyId, copy: m.copy } })
+            : await save({ ...withKey(l, m.keyId, root), current: null, making: null });
         } else if (m.replaces === null && s.key === null) {
           ({ local: l, status: s } = await commitKey(l));
         } else {
@@ -740,9 +722,12 @@ export function createKeys(o: KeysOptions): Keys {
 
   // MARK: What is said to the app
 
-  /** The account's other keys: those the server can still bring back, the last one given up first, and those only this device has. */
+  /**
+   * The account's other keys: its own on a server that has forgotten the one in use here; those the server can still bring
+   * back, the last one given up first; and those only this device has.
+   */
   const olderOf = (l: Local, s: Status | null, found: Found | null): OlderKey[] => {
-    const there = (s?.givenUp ?? []).filter((k) => k.keyId !== l.current);
+    const there = s ? others(l, s) : [];
     const here = l.keys.filter((k) => k.id !== l.current && !k.unused && !there.some((t) => t.keyId === k.id)).reverse();
     return [
       ...there.map((k): OlderKey => {
@@ -835,7 +820,7 @@ export function createKeys(o: KeysOptions): Keys {
     if (forgotten(l, s)) {
       l = await told(l, s);
       if (adopt && !rootOf(l, adopt.id)) l = await save(withKey(l, adopt.id, adopt.root));
-      return { state: "open", key: rootKey(held(l)!), how: "here", checked: false, problem: "behind", personal: cloud ? "unknown" : "none", personalProblem: null, code: null, older: olderOf(l, s, null), check: null };
+      return { state: "open", key: rootKey(held(l)!), how: "here", checked: false, problem: "behind", personal: cloud ? "unknown" : "none", personalProblem: null, code: null, older: olderOf(l, s, await halvesOf(s)), check: null };
     }
     // The account's key may be an earlier one here: another device took it back, or the server was another for a while.
     const back = s.key && l.current !== s.key.keyId ? rootOf(l, s.key.keyId) : null;
@@ -861,12 +846,12 @@ export function createKeys(o: KeysOptions): Keys {
         return ready(l, s, mine ? "here" : "adopted", { found });
       case "publish": {
         // The server lost it, and is told so to the app; or the app brings one.
-        const made = await makeKey(l, s, own!.root, { brought: true, replaces: null });
-        return mine ? ready(made.local, made.status, "here", { problem: "behind" }) : ready(made.local, made.status, "adopted");
+        const now = await makeKey(l, s, own!.root, { brought: true, replaces: null });
+        return mine ? ready(now.local, now.status, "here", { problem: "behind" }) : ready(now.local, now.status, "adopted");
       }
       case "create": {
-        const made = await makeKey(l, s, newKey(), { brought: false, replaces: null });
-        return ready(made.local, made.status, "created");
+        const now = await makeKey(l, s, newKey(), { brought: false, replaces: null });
+        return ready(now.local, now.status, "created");
       }
       case "empty":
         return { state: "empty", older: olderOf(l, s, found) };
@@ -987,11 +972,11 @@ export function createKeys(o: KeysOptions): Keys {
               const p = { userId, keyId: key.keyId, id: newId(), version: key.version + 1 };
               const code = { id: p.id, proof: b64url(await codeProof(symbols, p)), sealed: await sealWithCode(root, symbols, p) };
               // Written down first: if no answer comes, the app says it couldn't, and nobody knows what the person keeps.
-              await save(onKey(local, p.keyId, (k) => ({ ...k, asked: [...(k.asked ?? []), p.id].slice(-8) })));
+              await save(onKey(local, p.keyId, (k) => ({ ...k, asked: [...(k.asked ?? []), p.id].slice(-MAX_UNANSWERED) })));
               try {
                 const status = checked((await call("POST", "/code", { proof: await proofOf(root), version: p.version, code })).status);
                 const l = onPaper(await load(), status, p.keyId, { id: p.id, createdAt: status.key?.code?.createdAt ?? status.now });
-                await save({ ...l, seen: follow(l.seen, status) });
+                await save({ ...l, seen: lastSeen(l, status) });
                 return;
               } catch (e) {
                 if (!(e instanceof KeysError) || e.reason !== "conflict" || i === TRIES) throw e;
@@ -1018,8 +1003,8 @@ export function createKeys(o: KeysOptions): Keys {
       if (given.length) throw new TypeError("startOver() makes a new key: takeBack(key) is what brings one back");
       const root = newKey();
       return opening(async (l, s) => {
-        const made = await makeKey(l, s, root, { brought: false, replaces: s.key?.keyId ?? null });
-        return ready(made.local, made.status, "created");
+        const now = await makeKey(l, s, root, { brought: false, replaces: s.key?.keyId ?? null });
+        return ready(now.local, now.status, "created");
         // If another device changes the key meanwhile, what it left is opened like any other: never given up in its turn.
       }, { again: asIs });
     },
@@ -1030,20 +1015,21 @@ export function createKeys(o: KeysOptions): Keys {
       return opening(async (l, s) => {
         const id = await keyId(root, userId);
         const was = rootOf(l, id) ? "here" : "adopted";
-        if (s.key?.keyId === id) return asIs(await save(using(l, id, root)), s);
+        if (s.key?.keyId === id) return asIs(await save(choosing(l, id, root)), s);
         if (s.key && s.givenUp.some((k) => k.keyId === id)) {
           // It comes back as it was, with its copies and its code.
           const status = checked((await call("POST", "/key", { proof: await proofOf(root), copy: null, code: null, replaces: s.key.keyId })).status);
-          return ready(await save(using(l, id, root)), status, was);
+          return ready(await save(choosing(l, id, root)), status, was);
         }
-        const made = await makeKey(l, s, root, { brought: true, replaces: s.key?.keyId ?? null });
-        return ready(made.local, made.status, was);
+        const now = await makeKey(l, s, root, { brought: true, replaces: s.key?.keyId ?? null });
+        return ready(now.local, now.status, was);
       }, { again: asIs });
     },
 
     openOlder: () =>
       opening(async (l, s) => {
-        const wanted = (await halvesOf(s)).fitting.filter((h) => h.keyId !== s.key?.keyId && !rootOf(l, h.keyId));
+        const { fitting } = await halvesOf(s);
+        const wanted = others(l, s).flatMap((k) => (rootOf(l, k.keyId) ? [] : fitting.filter((h) => h.keyId === k.keyId)));
         if (wanted.length) {
           for (const k of await release(wanted)) l = withKey(l, k.id, k.root);
           l = await save(l);
@@ -1066,9 +1052,9 @@ export function createKeys(o: KeysOptions): Keys {
           }
           const { local: l, status: s } = known;
           const { fitting, seen } = await halvesOf(s);
-          // A way back that ends is no way back: neither a copy that waits to go, nor a key that was given up. Nor is one made
-          // on a server that isn't the one this device knew: it goes with it if that one comes back.
-          const stays = (c: { createdAt: number }) => !behind(l, s) || (c.createdAt <= l.seen!.at && c.createdAt < (l.seen!.away ?? s.now));
+          // A way back that ends is no way back: neither a copy that waits to go, nor a key that was given up. Nor is one that
+          // wasn't on the server this device knew when it last saw it: it goes with this one if that one comes back.
+          const stays = (c: { id: string }) => !behind(l, s) || l.seen!.ways.includes(c.id);
           const again = (id: string) => s.key?.keyId === id && (
             (hasCode(l, s, s.key) && stays(s.key.code!)) || s.key.copies.some((c) => c.endsAt === null && stays(c) && fitting.some((h) => h.id === c.id)));
           const lost = l.keys.filter((k) => !k.unused && !again(k.id)).map((k) => k.id);

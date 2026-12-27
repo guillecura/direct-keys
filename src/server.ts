@@ -189,6 +189,8 @@ export interface Status {
   givenUp: KeyStatus[];
   /** Copies it had and destroyed, by their ids: what is left of these in a cloud opens nothing, and can go. */
   ended: string[];
+  /** Keys it had and destroyed, by their ids: a device that holds one knows that the account went on without it. */
+  endedKeys: string[];
 }
 
 const describeKey = (k: StoredKey): KeyStatus => ({
@@ -205,7 +207,7 @@ function describe(userId: string, r: KeyRecord, now: number): Status {
   const key = currentKey(r);
   return {
     userId, now, change: r.change, marks: r.marks, key: key && describeKey(key), givenUp: r.keys.filter((k) => k !== key).map(describeKey),
-    ended: r.ended.filter((c) => c.at <= now).map((c) => c.id),
+    ended: r.ended.filter((c) => c.at <= now).map((c) => c.id), endedKeys: r.endedKeys.map((k) => k.id),
   };
 }
 

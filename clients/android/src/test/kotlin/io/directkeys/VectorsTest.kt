@@ -131,11 +131,16 @@ class VectorsTest {
             assertEquals(c.getString("name"), c.getJSONArray("then").strings(), Rules.strays(halves, copies, ended))
         }
         for (c in cases("follow")) {
-            fun seen(of: String) = c.optJSONObject(of)?.let { Rules.LastSeen(it.getLong("change"), it.getString("mark"), it.getLong("at"), it.longOrNull("away")) }
+            fun seen(of: String) = c.optJSONObject(of)?.let { Rules.LastSeen(it.getLong("change"), it.getString("mark"), it.getLong("at"), it.getJSONArray("ways").strings(), it.longOrNull("away")) }
             val server = c.getJSONObject("server")
             val marks = server.getJSONArray("marks").strings()
             assertEquals(c.getString("name"), c.getBoolean("goesOn"), Rules.goesOn(seen("seen"), server.getLong("change"), marks))
-            assertEquals(c.getString("name"), seen("then"), Rules.follow(seen("seen"), server.getLong("now"), server.getLong("change"), marks))
+            assertEquals(c.getString("name"), seen("then"), Rules.follow(seen("seen"), server.getLong("now"), server.getLong("change"), marks, server.getJSONArray("ways").strings()))
+        }
+        for (c in cases("stands")) {
+            val key = c.getJSONObject("key")
+            val seen = c.longOrNull("seenAt")?.let { Rules.LastSeen(3, "m3", it, emptyList()) }
+            assertEquals(c.getString("name"), c.getBoolean("then"), Rules.stands(key.optBoolean("known"), key.longOrNull("first"), seen, c.getLong("since")))
         }
         for (c in cases("underWay")) assertEquals(c.getBoolean("then"), Rules.underWay(c.getLong("madeAt"), c.getLong("now")))
     }
@@ -145,22 +150,49 @@ class VectorsTest {
         for (bad in listOf("AAECAw==", "AAECAx", "AAEC+w", "AAECA", "AAECAwA", "", "AAE AAw")) assertNull(bad, fromBase64Url(bad, 4))
     }
 
-    /** What a phone keeps of a change under way, written and read back. */
+    /** What a phone keeps, written and read back. */
     @Test fun whatThisPhoneKeepsReadsBackAsItWas() {
         val made = MadeCopy(Format.newId(), 3, "block-store", "dk1a.…", "half", "proof", "sealed")
         val key = HeldKey(Format.newId(), Format.random(32).base64Url())
+        val seen = Rules.LastSeen(7, Format.newId(), 1_764_700_000_000, listOf(Format.newId(), Format.newId()))
         val kept = listOf(
             Local(),
             Local(key.id, listOf(key)),
             Local(null, listOf(key), Making.Key(Format.newId(), Format.random(32).base64Url(), true, null, null)),
             Local(null, emptyList(), Making.Key(Format.newId(), Format.random(32).base64Url(), false, key.id, made)),
             Local(key.id, listOf(key, HeldKey(Format.newId(), Format.random(32).base64Url(), unused = true)), Making.Copy(key.id, made)),
-            Local(key.id, listOf(key), seen = Rules.LastSeen(7, Format.newId(), 1_764_700_000_000)),
-            Local(key.id, listOf(key), seen = Rules.LastSeen(7, Format.newId(), 1_764_700_000_000, away = 1_764_700_000_001)),
+            Local(key.id, listOf(key), seen = seen),
+            Local(key.id, listOf(key.copy(known = true, first = 1_764_700_000_000)), seen = seen.copy(away = 1_764_700_000_001)),
             Local(key.id, listOf(key.copy(code = Paper(Format.newId(), 1_764_700_000_000, Format.newId()), asked = listOf(Format.newId(), Format.newId())))),
         )
         for (local in kept) assertEquals(local, Local.of(local.json()))
-        for (other in listOf("", "{}", "not json", kept[1].json().replace("\"v\":1", "\"v\":2"))) assertNull(other, Local.of(other))
         assertTrue("nothing of a key in a log", kept.all { key.root !in it.toString() })
+    }
+
+    /**
+     * vectors/kept.json: what 0.1.0 of each client kept, read by this one, whole; and texts with something in them that can't
+     * be understood, which is dropped, and never a key.
+     */
+    @Test fun whatAnyClientKeptIsReadForEver() {
+        val kept = JSONObject(File(repository, "vectors/kept.json").readText())
+        val texts = kept.getJSONArray("texts").objects()
+        assertEquals(listOf("TypeScript 0.1.0", "Swift 0.1.0", "Android 0.1.0"), texts.map { it.getString("from") })
+        for (c in texts) {
+            val text = c.getString("text")
+            assertEquals(c.getString("from"), plain(JSONObject(text)), plain(JSONObject(Local.of(text)!!.json())))
+        }
+        for (c in kept.getJSONArray("others").objects()) {
+            val read = Local.of(c.getString("text"))
+            assertEquals(c.getString("what"), plain(c.get("reads")), read?.let { plain(JSONObject(it.json())) })
+        }
+    }
+
+    /** JSON as maps and lists, to compare whatever the order. */
+    private fun plain(of: Any?): Any? = when (of) {
+        is JSONObject -> of.keys().asSequence().toList().associateWith { plain(of.get(it)) }
+        is JSONArray -> List(of.length()) { plain(of.get(it)) }
+        is Number -> of.toLong()
+        JSONObject.NULL -> null
+        else -> of
     }
 }

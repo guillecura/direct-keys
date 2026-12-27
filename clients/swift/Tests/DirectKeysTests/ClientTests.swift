@@ -80,11 +80,17 @@ struct RefusingCloud: PersonalStore {
     func remove(id: String, account: String) async throws { try await inner.remove(id: id, account: account) }
 }
 
-/// A way a phone may find things, and what the TypeScript client says and leaves from there (test/ways.ts).
+/// A way a phone may find things, for a person of its own: their keys by name, the text and the halves the TypeScript client
+/// has there, and what it says and leaves from there (test/ways.ts).
 private struct Way: Decodable {
+    struct Entry: Decodable { let id, text: String }
     let account: Int
-    let cloud, has, uses, seen, paper, call, brings: String
+    let cloud, has, uses, came, seen, paper, call, brings: String
     let code, create, fresh: Bool
+    let userId: String
+    let keys: [String: String]
+    let text: String?
+    let entries: [Entry]
     let said, left: String
 }
 
@@ -648,6 +654,129 @@ final class ClientTests: XCTestCase {
         XCTAssertEqual(cloud.entries.count, 1, "and a month later it goes")
     }
 
+    /// What a cloud has reaches another phone's.
+    private func arrives(_ from: MemoryPersonalStore, _ to: MemoryPersonalStore) async throws {
+        for entry in from.entries { try await to.add(entry, account: Format.accountTag(namespace: "default", userId: userId)) }
+    }
+
+    func testAPhoneSetUpWhileTheServerHasNoDataGoesOnToTheAccountsKey() async throws {
+        for how in ["open", "start over", "adopt"] {
+            userId = UUID().uuidString.lowercased()
+            try await keep("nothing")
+            let (cloud, old) = (MemoryPersonalStore(), MemoryDeviceStore())
+            let phone = device(cloud, store: old)
+            let first = try opened(try await full(phone))
+            let paper = phone.newCode()
+            try await phone.save(paper)
+            try await clock(on: 40 * 86_400_000)
+            try await keep("right")
+            try await put("nothing")
+            try await clock(on: 60_000)
+            // This phone's cloud hasn't brought the half yet, and nor has the app its data: it says that the account has none.
+            let (theirs, store) = (MemoryPersonalStore(), MemoryDeviceStore())
+            let next = device(theirs, store: store)
+            let made = try opened(how == "start over" ? try await next.startOver() : try await full(next, adopt: how == "adopt" ? Format.random(32) : nil))
+            // The one that always had the good key is opened in that hour, and hears of the other.
+            try await arrives(theirs, cloud)
+            try await expect(try opened(try await full(phone)).key.id, made.key.id)
+            try await put("right")
+            try await clock(on: 50 * 60_000)
+            // With the paper alone it asks for it; with the half it opens by itself.
+            let bare = device(nil, store: MemoryDeviceStore(try store.read()))
+            try await expect(try locked(try await full(bare)).code, true, how)
+            try await arrives(cloud, theirs)
+            for r in [try opened(try await bare.restore(code: paper.code)), try opened(try await full(next)), try opened(try await full(phone))] {
+                XCTAssertEqual(r.key.id, first.key.id, how)
+                XCTAssertTrue(r.checked)
+                XCTAssertEqual(r.older.map { $0.key?.bytes }, [made.key.bytes], "what was sealed in that hour still opens")
+            }
+            try await expect(try opened(try await full(phone)).problem, nil, "the server it knew")
+            try await expect(try await next.status().givenUp.count, 0, "nothing was given up for it")
+            try await expect(try await phone.forget(), .kept(last: [made.key.id]))
+        }
+    }
+
+    func testAStartOverOnABackupLeavesTheServersOwnKeySaid() async throws {
+        let (cloud, theirs) = (MemoryPersonalStore(), MemoryPersonalStore())
+        let before = device(cloud)
+        let first = try opened(try await full(before))
+        try await keep("old")
+        try await clock(on: 86_400_000)
+        try await before.save(before.newCode())
+        try await keep("right")
+        try await put("old")
+        let next = device(theirs)
+        try await expect(try locked(try await full(next)).why, .noHalf)
+        let second = try opened(try await next.startOver())
+        try await put("right")
+        try await clock(on: 50 * 60_000)
+        try await arrives(cloud, theirs)
+        let r = try opened(try await full(next))
+        XCTAssertEqual(r.key.id, second.key.id, "it was asked for on this phone")
+        XCTAssertFalse(r.checked)
+        XCTAssertEqual(r.problem, "behind")
+        XCTAssertEqual(r.older.map(\.id), [first.key.id])
+        let its = try XCTUnwrap(r.older.first)
+        XCTAssertNil(its.key, "before anybody gives it up")
+        XCTAssertNil(its.until)
+        XCTAssertTrue(its.half && its.code)
+        let here = try await next.openOlder().older.first?.key
+        let back = try opened(try await next.takeBack(try XCTUnwrap(here)))
+        XCTAssertEqual(back.key.bytes, first.key.bytes)
+        XCTAssertTrue(back.checked)
+        XCTAssertEqual(back.older.map { $0.key?.bytes }, [second.key.bytes])
+        try await expect(try await next.status().givenUp.count, 0)
+    }
+
+    func testASignOutCountsOnNothingThatTheServerItKnewDidntHave() async throws {
+        // The other data twice, or two servers that take turns.
+        let phone = device(nil)
+        let first = try opened(try await full(phone))
+        try await phone.save(phone.newCode())
+        try await keep("other")
+        try await clock(on: 1)
+        try await phone.save(phone.newCode())
+        try await keep("right")
+        try await put("other")
+        try await expect(try opened(try await full(phone)).problem, "behind")
+        try await clock(on: 1)
+        let paper = phone.newCode()
+        try await phone.save(paper)
+        try await keep("other")
+        try await put("right")
+        try await clock(on: 60_000)
+        try await expect(try opened(try await full(phone)).code, false, "the paper is of the other one")
+        try await put("other")
+        try await clock(on: 60_000)
+        try await expect(try opened(try await full(phone)).problem, "behind")
+        try await expect(try await phone.forget(), .kept(last: [first.key.id]))
+        try await put("right")
+        let typed = await reason { _ = try await device(nil).restore(code: paper.code) }
+        XCTAssertEqual(typed, "code_wrong", "nothing else would have brought it back")
+    }
+
+    func testAKeyThatItsServerDestroyedIsntOneItNeverHad() async throws {
+        let (cloud, theirs) = (MemoryPersonalStore(), MemoryPersonalStore())
+        let (phone, other) = (device(cloud), device(theirs))
+        let first = try opened(try await full(phone))
+        let code = phone.newCode()
+        try await phone.save(code)
+        _ = try await other.restore(code: code.code)
+        // The server's clock is a day ahead when this phone last looks, and right again when the other one starts over.
+        try await clock(on: 86_400_000)
+        try await phone.rotate()
+        try await clock(on: -86_400_000 + 3_600_000)
+        let second = try opened(try await other.startOver())
+        try await clock(on: 33 * 86_400_000)
+        try await arrives(theirs, cloud)
+        try await expect(try await phone.status().endedKeys, [first.key.id])
+        let r = try opened(try await full(phone))
+        XCTAssertEqual(r.key.bytes, second.key.bytes)
+        XCTAssertTrue(r.checked)
+        XCTAssertNil(r.problem)
+        XCTAssertEqual(r.older.map { $0.key?.bytes }, [first.key.bytes])
+    }
+
     func testACodeWhoseSavingWasNeverAnsweredIsOnNobodysPaper() async throws {
         let phone = device(nil)
         let first = try opened(try await full(phone))
@@ -660,6 +789,13 @@ final class ClientTests: XCTestCase {
         try await expect(try await phone.status().key?.version, 3, "but it got there")
         try await expect(try opened(try await full(phone)).code, false)
         try await expect(try await phone.forget(), .kept(last: [first.key.id]))
+        // Nor after many more that didn't get there.
+        for _ in 1...20 {
+            try await server.control("POST", "late")
+            let said = await reason { try await phone.save(phone.newCode()) }
+            XCTAssertEqual(said, "offline")
+        }
+        try await expect(try opened(try await full(phone)).code, false)
         try await phone.save(lost)
         try await expect(try opened(try await full(phone)).code, true)
         try await expect(try opened(try await device(nil).restore(code: lost.code)).key.bytes, first.key.bytes)
@@ -708,83 +844,29 @@ final class ClientTests: XCTestCase {
         try await expect(try opened(try await device(cloud).startOver()).how, .created)
     }
 
-    /// Each call, from every way a phone may find things: it says what the TypeScript client says there, and leaves the
-    /// same behind it.
+    /// Each call, from every way a phone may find things (test/ways.ts), each with an account of its own, and the very text
+    /// that the TypeScript client has there: it says what that one says, and leaves the same behind it.
     func testFromEveryWayAPhoneMayFindThingsItSaysWhatTheOthersSay() async throws {
         let ways = try JSONDecoder().decode([Way].self, from: try await server.control("POST", "ways"))
-        XCTAssertGreaterThan(ways.count, 4000)
-        for (account, code) in [(0, false), (1, false), (2, false), (1, true)] {
-            // The account as another phone made it, once, and put back as it was for each.
-            userId = UUID().uuidString.lowercased()
-            let tag = Format.accountTag(namespace: "default", userId: userId)
-            let made = MemoryPersonalStore()
-            var keys = ["stray": Format.random(32), "new": Format.random(32)]
-            if account > 0 { keys["own"] = try opened(try await full(device(made))).key.bytes }
-            if account > 1 {
-                keys["given"] = keys["own"]
-                keys["own"] = try opened(try await device(made).startOver()).key.bytes
+        XCTAssertGreaterThan(ways.count, 5000)
+        for way in ways {
+            let keys = try way.keys.mapValues { try XCTUnwrap(Data(base64URL: $0, count: Format.keyBytes)) }
+            let name = { (id: String) in keys.first { Format.keyId($0.value, userId: way.userId) == id }?.key ?? "another" }
+            let cloud = MemoryPersonalStore()
+            let tag = Format.accountTag(namespace: "default", userId: way.userId)
+            for entry in way.entries { try await cloud.add(PersonalEntry(id: entry.id, text: entry.text), account: tag) }
+            let personal: (any PersonalStore)? = switch way.cloud {
+            case "none": nil
+            case "refused": RefusingCloud(inner: cloud)
+            default: cloud
             }
-            if code {
-                let other = device(made)
-                _ = try await full(other)
-                try await other.save(other.newCode())
-            }
-            let ids = keys.mapValues { [userId] in Format.keyId($0, userId: userId) }
-            let foreign = Format.Half(keyId: Format.newId(), id: Format.newId(), version: 1, madeAt: try await clock(), personal: Format.random(32))
-            try await keep("base")
-            try await clock(on: 11 * 60_000)
-            let there = try await device(made).status()
-            for way in ways where way.account == account && way.code == code {
-                try await put("base")
-                var local = Local()
-                for name in way.has.split(separator: " ").map(String.init) { local = local.with(ids[name]!, keys[name]!) }
-                local.current = ids[way.uses]
-                remember(way, &local, there)
-                let store = MemoryDeviceStore(way.has.isEmpty ? nil : try JSONEncoder().encode(local))
-                let cloud = MemoryPersonalStore()
-                let holds = way.cloud.split(separator: " ").compactMap { ids[String($0)] }
-                for entry in made.entries where holds.contains(where: entry.text.contains) { try await cloud.add(entry, account: tag) }
-                if way.cloud == "foreign" { try await cloud.add(PersonalEntry(id: foreign.id, text: foreign.entry), account: tag) }
-                if way.cloud == "damaged" { try await cloud.add(PersonalEntry(id: foreign.id, text: String(foreign.entry.dropLast(9))), account: tag) }
-                let personal: (any PersonalStore)? = switch way.cloud {
-                case "none": nil
-                case "refused": RefusingCloud(inner: cloud)
-                default: cloud
-                }
-                let session = "Bearer \(userId)|\(way.fresh ? "now" : "1764700000000")"
-                let phone = DirectKeys(url: server.url!, userId: userId, personal: personal, device: store) { ["Authorization": session] }
-                let name = { (id: String) in ids.first { $0.value == id }?.key ?? "another" }
-                let said = try await answer(phone, way, keys, name)
-                let after = try store.read().map { try JSONDecoder().decode(Local.self, from: $0) } ?? Local()
-                let left = left(after, try await phone.status(), name)
-                XCTAssertEqual([said, left], [way.said, way.left], "\(way)")
-            }
-        }
-    }
-
-    /// What this phone has written down of the server and of the paper, as test/ways.ts has it.
-    private func remember(_ way: Way, _ local: inout Local, _ there: Status) {
-        let day = 86_400_000
-        let other = Rules.LastSeen(change: there.change, mark: Format.newId(), at: there.now)
-        switch way.seen {
-        case "last": local.seen = Rules.LastSeen(change: there.change, mark: there.marks.last!, at: there.now)
-        case "first": local.seen = Rules.LastSeen(change: 1, mark: there.marks[0], at: there.key!.since - 1)
-        case "another's": local.seen = other
-        case "another's for a day": local.seen = Rules.LastSeen(change: other.change, mark: other.mark, at: other.at, away: there.now - day)
-        case "another's for a week": local.seen = Rules.LastSeen(change: other.change, mark: other.mark, at: other.at, away: there.now - 8 * day)
-        default: XCTAssertEqual(way.seen, "")
-        }
-        guard let key = there.key else { return }
-        let (id, at) = key.code.map { ($0.id, $0.createdAt) } ?? (Format.newId(), there.now)
-        local = local.on(key.keyId) { held in
-            switch way.paper {
-            case "it": held.code = HeldKey.Paper(id: id, at: at, mark: there.marks.last!)
-            case "before": held.code = HeldKey.Paper(id: Format.newId(), at: at + 1, mark: there.marks[0])
-            case "before elsewhere": held.code = HeldKey.Paper(id: Format.newId(), at: at - 1, mark: Format.newId())
-            case "after elsewhere": held.code = HeldKey.Paper(id: Format.newId(), at: at + 1, mark: Format.newId())
-            case "never answered": held.asked = [id]
-            default: XCTAssertEqual(way.paper, "")
-            }
+            let store = MemoryDeviceStore(way.text.map { Data($0.utf8) })
+            let session = "Bearer \(way.userId)|\(way.fresh ? "now" : "1764700000000")"
+            let phone = DirectKeys(url: server.url!, userId: way.userId, personal: personal, device: store) { ["Authorization": session] }
+            let said = try await answer(phone, way, keys, name)
+            let after = try store.read().map { try JSONDecoder().decode(Local.self, from: $0) } ?? Local()
+            let left = left(after, try await phone.status(), name)
+            XCTAssertEqual([said, left], [way.said, way.left], "\(way)")
         }
     }
 
@@ -832,9 +914,10 @@ final class ClientTests: XCTestCase {
             seen.mark == status.marks.last ? "its last change" : status.marks.contains(seen.mark) ? "a change of its" : "another server"
         } ?? "nothing"
         let paper = own?.code.map { $0.id == status.key?.code?.id ? "it" : "another" } ?? "none"
-        return "phone: \(names(local.keys.map(\.id))), uses \(local.current.map(name) ?? "none"); "
-            + "remembers \(server)\(local.seen?.away == nil ? "" : " and this one since"), code \(paper), unanswered \(own?.asked?.count ?? 0); "
-            + "account: \(status.key.map { name($0.keyId) } ?? "none"), given up \(names(status.givenUp.map(\.keyId)))"
+        func held(_ which: (HeldKey) -> Bool) -> String { names(local.keys.filter(which).map(\.id)) }
+        return "phone: \(held { _ in true }), uses \(local.current.map(name) ?? "none"); known \(held(\.known)), first \(held { $0.first != nil }); "
+            + "remembers \(server) with \(local.seen?.ways.count ?? 0)\(local.seen?.away == nil ? "" : " and this one since"), code \(paper), unanswered \(own?.asked.count ?? 0); "
+            + "account: \(status.key.map { name($0.keyId) } ?? "none"), given up \(names(status.givenUp.map(\.keyId))), destroyed \(names(status.endedKeys))"
     }
 
     func testARotationThatFailedIsntDoneLater() async throws {

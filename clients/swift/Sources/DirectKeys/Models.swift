@@ -40,7 +40,8 @@ public struct OlderKey: Identifiable, Sendable {
     /// The key itself, when this device has it: to open what it sealed, or to make it the account's again (`takeBack`).
     public let key: RootKey?
     /// Until when the server can still bring it back (milliseconds since 1970, its clock): after that it is gone for good.
-    /// Nil when it can't, or wasn't asked. With `key` here and no `until`, this device may be the only place that has it.
+    /// Nil when it can't, or wasn't asked: with `key` here, this device may be the only place that has it. Nil too for the
+    /// server's own key, when it has never heard of the one in use here (`OpenKey.problem`): nobody has given that one up.
     public let until: Int?
     /// Its half is in this cloud: `openOlder()` opens it.
     public let half: Bool
@@ -86,7 +87,8 @@ public enum Opened: Sendable {
     /// The key, when it is open.
     public var key: RootKey? { if case .open(let open) = self { open.key } else { nil } }
 
-    /// The account's other keys: those here, and those that can still be brought back. The last one given up comes first.
+    /// The account's other keys: those here, and those that can still be brought back, the last one given up first. Before
+    /// them all, the server's own, when it has never heard of the one in use here.
     public var older: [OlderKey] {
         switch self {
         case .open(let open): open.older
@@ -133,8 +135,9 @@ public struct OpenKey: Sendable {
     public let checked: Bool
     /// What is wrong on the server's side, when something is: `offline`, `unauthorized` (sign in again; the key works
     /// meanwhile), any other reason why it couldn't be asked, or `behind`: it isn't where this device left it, so a backup
-    /// was put in its place, or it is another. With `checked` false, that one doesn't know this key: `takeBack(key)` makes
-    /// it the account's again.
+    /// was put in its place, or it is another. With `checked` false too, that one has never heard of this key, and has
+    /// another for the account, the first of `older`. Go on with this one, and don't give the other up without having opened
+    /// it: the right server may come back (README, `behind`).
     public let problem: String?
     public let personal: Personal
     /// Why `personal` is `failed`: what the cloud threw (a `KeychainFailure`), `PersonalStoreProblem.timeout` when it
@@ -216,10 +219,12 @@ public struct Status: Decodable, Hashable, Sendable {
     public let givenUp: [Key]
     /// Copies it had and destroyed, by their ids: what is left of these in a cloud opens nothing, and can go.
     public let ended: [String]
+    /// Keys it had and destroyed, by their ids: a device that holds one knows that the account went on without it.
+    public let endedKeys: [String]
 
     var keys: [Key] { (key.map { [$0] } ?? []) + givenUp }
 
-    enum CodingKeys: String, CodingKey { case userId, now, change, marks, key, givenUp, ended }
+    enum CodingKeys: String, CodingKey { case userId, now, change, marks, key, givenUp, ended, endedKeys }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -231,7 +236,7 @@ public struct Status: Decodable, Hashable, Sendable {
         guard c.contains(.key) else { throw DecodingError.keyNotFound(CodingKeys.key, .init(codingPath: c.codingPath, debugDescription: "no key field")) }
         key = try c.decodeIfPresent(Key.self, forKey: .key)
         givenUp = try c.decode([Key].self, forKey: .givenUp)
-        ended = try c.decode([String].self, forKey: .ended)
+        (ended, endedKeys) = (try c.decode([String].self, forKey: .ended), try c.decode([String].self, forKey: .endedKeys))
         for k in (key.map { [$0] } ?? []) + givenUp where !k.isWhole {
             throw DecodingError.dataCorruptedError(forKey: .key, in: c, debugDescription: "not a direct-keys key")
         }

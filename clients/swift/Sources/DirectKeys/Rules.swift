@@ -55,6 +55,8 @@ enum Rules {
         let change: Int
         let mark: String
         let at: Int
+        /// The ways back to the account's key that there were: the ids of its recovery code and of its copies in use.
+        let ways: [String]
         /// Since when the server isn't the one that had that change.
         var away: Int?
     }
@@ -71,14 +73,25 @@ enum Rules {
 
     /// What to remember after hearing the server: its last change if it goes on, or was taken for good; and since when it
     /// doesn't.
-    static func follow(_ seen: LastSeen?, now: Int, change: Int, marks: [String]) -> LastSeen? {
+    static func follow(_ seen: LastSeen?, now: Int, change: Int, marks: [String], ways: [String]) -> LastSeen? {
         if var seen, !goesOn(seen, change: change, marks: marks), now - (seen.away ?? now) < awayFor {
             seen.away = seen.away ?? now
             return seen
         }
         guard let mark = marks.last else { return nil }
-        if let seen, seen.mark == mark, seen.away == nil { return seen }
-        return LastSeen(change: change, mark: mark, at: now)
+        if let seen, seen.mark == mark, seen.away == nil, seen.ways == ways { return seen }
+        return LastSeen(change: change, mark: mark, at: now, ways: ways)
+    }
+
+    /// Whether the key in use here stays in use against a server that shows another, there since `since`, and has never heard
+    /// of this one: it isn't among those it has, nor among those it destroyed. It stays when it is `known` to be the
+    /// account's (the server this device knew said so, or this device put it in the place of another) and the other isn't
+    /// news: then a backup took that server's place, or this is another. One that was only heard of on another server goes
+    /// when the known one is back. And a `first` key never counts against one that the account already had: it was made while
+    /// the server had no data, or not its own.
+    static func stands(known: Bool, first: Int?, _ seen: LastSeen?, since: Int) -> Bool {
+        guard known, let seen, since <= seen.at else { return false }
+        return first.map { since >= $0 } ?? true
     }
 
     /// How long another device may take to make the account's first key: its half goes to the cloud before the server has
@@ -105,5 +118,13 @@ enum Rules {
     /// the good one.
     static func strays(_ halves: [String], copies: [String], ended: [String]) -> [String] {
         halves.filter { ended.contains($0) && !copies.contains($0) }
+    }
+}
+
+extension Rules.LastSeen {
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(change: try c.decode(Int.self, forKey: .change), mark: try c.decode(String.self, forKey: .mark), at: try c.decode(Int.self, forKey: .at),
+                  ways: c.maybe(.ways) ?? [], away: c.maybe(.away))
     }
 }

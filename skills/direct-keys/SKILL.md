@@ -54,6 +54,13 @@ the repository. Read "What it protects from, and what it doesn't" before promisi
   To go back to a key there is `takeBack(key)`.
 - `behind` in an answer means that the server isn't the one this phone knew (a backup in its place, another database): tell
   whoever runs it, and go on. `code: false` offers a recovery code even if one was saved before: the server hasn't got it.
+- `behind` with `checked: false`: that server has another key for the account, the first of `older`, and never heard of the one
+  in use. Go on with the one in use, and **never call `takeBack(r.key)` by itself**: it gives up the server's, which is destroyed
+  30 days later. Only when whoever runs the server says that this data is there to stay: open the server's (`openOlder()`, or
+  `restore(code)`), `takeBack` that one, and seal again with it what the other sealed. `checked: false` without `behind` only says
+  that nobody has been asked yet (`check`) or could be (`problem`).
+- Never put the project's API on a backup for a while, nor on another database, to see: stop it (503) until the right data is
+  there. The phones that have their key go on with it.
 - `lost` in an account that has no data yet is no alarm: start over.
 - Writing the audit event is waited for before a key is handed over, made or replaced, and a failure there stops it: write a
   row, and send the message from a queue. Tell the person of `released` and `replaced`.

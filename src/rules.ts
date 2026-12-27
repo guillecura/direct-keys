@@ -81,6 +81,8 @@ export interface LastSeen {
   change: number;
   mark: string;
   at: number;
+  /** The ways back to the account's key that there were: the ids of its recovery code and of its copies in use. */
+  ways: string[];
   /** Since when the server isn't the one that had that change. */
   away?: number;
 }
@@ -96,12 +98,23 @@ export const goesOn = (seen: LastSeen | null, s: { change: number; marks: string
 export const AWAY_MS = 7 * 86_400_000;
 
 /** What to remember after hearing the server: its last change if it goes on, or was taken for good; and since when it doesn't. */
-export function follow(seen: LastSeen | null, s: { now: number; change: number; marks: string[] }): LastSeen | null {
+export function follow(seen: LastSeen | null, s: { now: number; change: number; marks: string[]; ways: string[] }): LastSeen | null {
   if (seen && !goesOn(seen, s) && s.now - (seen.away ?? s.now) < AWAY_MS) return seen.away === undefined ? { ...seen, away: s.now } : seen;
   const mark = s.marks.at(-1);
   if (mark === undefined) return null;
-  return seen?.mark === mark && seen.away === undefined ? seen : { change: s.change, mark, at: s.now };
+  const same = seen?.mark === mark && seen.away === undefined && seen.ways.join() === s.ways.join();
+  return same ? seen : { change: s.change, mark, at: s.now, ways: s.ways };
 }
+
+/**
+ * Whether the key in use here stays in use against a server that shows another, there since `since`, and has never heard of
+ * this one: it isn't among those it has, nor among those it destroyed. It stays when it is known to be the account's (the
+ * server this device knew said so, or this device put it in the place of another) and the other isn't news: then a backup
+ * took that server's place, or this is another. One that was only heard of on another server goes when the known one is back.
+ * And a first key never counts against one that the account already had: it was made while the server had no data, or not its own.
+ */
+export const stands = (key: { known?: boolean; first?: number }, seen: LastSeen | null, since: number): boolean =>
+  key.known === true && seen !== null && since <= seen.at && (key.first === undefined || since >= key.first);
 
 /** How long another device may take to make the account's first key: its half goes to the cloud before the server has the rest. */
 export const MAKING_MS = 10 * 60_000;

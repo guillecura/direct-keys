@@ -58,10 +58,11 @@ internal object Rules {
     }
 
     /**
-     * What a phone remembers of the server, by its clock: how many changes there had been [at], and the last one's name; and
-     * since when the server isn't the one that had that change ([away]).
+     * What a phone remembers of the server, by its clock: how many changes there had been [at], and the last one's name; the
+     * [ways] back to the account's key that there were, by the ids of its recovery code and of its copies in use; and since
+     * when the server isn't the one that had that change ([away]).
      */
-    data class LastSeen(val change: Long, val mark: String, val at: Long, val away: Long? = null)
+    data class LastSeen(val change: Long, val mark: String, val at: Long, val ways: List<String>, val away: Long? = null)
 
     /**
      * Whether the server goes on from what the phone saw: it has that change among those it names, which are the last ones,
@@ -73,11 +74,21 @@ internal object Rules {
     const val AWAY_MS = 7 * 86_400_000L
 
     /** What to remember after hearing the server: its last change if it goes on, or was taken for good; and since when it doesn't. */
-    fun follow(seen: LastSeen?, now: Long, change: Long, marks: List<String>): LastSeen? {
+    fun follow(seen: LastSeen?, now: Long, change: Long, marks: List<String>, ways: List<String>): LastSeen? {
         if (seen != null && !goesOn(seen, change, marks) && now - (seen.away ?: now) < AWAY_MS) return seen.copy(away = seen.away ?: now)
         val mark = marks.lastOrNull() ?: return null
-        return if (seen != null && seen.mark == mark && seen.away == null) seen else LastSeen(change, mark, now)
+        return if (seen != null && seen.mark == mark && seen.away == null && seen.ways == ways) seen else LastSeen(change, mark, now, ways)
     }
+
+    /**
+     * Whether the key in use here stays in use against a server that shows another, there [since] then, and has never heard of
+     * this one: it isn't among those it has, nor among those it destroyed. It stays when it is [known] to be the account's (the
+     * server this phone knew said so, or this phone put it in the place of another) and the other isn't news: then a backup
+     * took that server's place, or this is another. One that was only heard of on another server goes when the known one is
+     * back. And a [first] key never counts against one that the account already had: it was made while the server had no data,
+     * or not its own.
+     */
+    fun stands(known: Boolean, first: Long?, seen: LastSeen?, since: Long): Boolean = known && seen != null && since <= seen.at && (first == null || since >= first)
 
     /** How long another phone may take to make the account's first key: its half goes to the cloud before the server has the rest. */
     const val MAKING_MS = 10 * 60_000L

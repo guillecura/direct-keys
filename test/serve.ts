@@ -13,7 +13,8 @@
  *   POST /test/hold?user=…, POST /test/held, POST /test/free
  *                                        that person's next GET is answered, and the answer waits to be freed; `held`
  *                                        says when there is one waiting
- *   POST /test/ways                      every way a phone may find things, and what the TypeScript client says from each
+ *   POST /test/ways                      every way a phone may find things, each with an account of its own as it is there,
+ *                                        and what the TypeScript client says from it
  *   POST /test/keep?user=…&as=…, POST /test/put?user=…&as=…
  *                                        that person's record kept under a name, and put back: the database of another day
  */
@@ -48,14 +49,17 @@ const server = createKeyServer({
   },
 });
 
-/** The ways as test/ways.ts has them, with the TypeScript client's answer (`said`) and what there is after it (`left`). */
+/** The ways as test/ways.ts has them, each for a person of its own; the TypeScript client's answer (`said`), and what there is after it (`left`). */
 async function answers() {
   const { left, phoneIn, said, ways } = await import("./ways.ts");
   const out = [];
-  for (const way of ways) {
-    const p = await phoneIn(way);
+  for (const [n, way] of ways.entries()) {
+    const userId = `way-${n}`;
+    const p = await phoneIn(way, userId, now());
+    const { record, ...start } = p.start;
+    if (record) await store.write(userId, record, null);
     const r = said(await p.run(), p.id);
-    out.push({ ...way, said: r, left: left(p.local.text ? JSON.parse(p.local.text) : null, await p.w.server.status(p.phone.session.userId), p.id) });
+    out.push({ ...way, userId, ...start, said: r, left: left(p.local.text ? JSON.parse(p.local.text) : null, await p.w.server.status(userId), p.id) });
   }
   return out;
 }

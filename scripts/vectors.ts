@@ -16,7 +16,7 @@ import { sha256 } from "../src/crypto.ts";
 import {
   accountTag, appKey, checkOf, codeKey, codeProof, context, halfProof, keyId, rootProof, sealWithCode, sealWithHalves, wrappingKey, writeHalf, type Place,
 } from "../src/format.ts";
-import { AWAY_MS, copyStep, follow, goesOn, MAKING_MS, RENEW_MS, step, strays, underWay, type HalvesSeen, type LastSeen, type Seen } from "../src/rules.ts";
+import { AWAY_MS, copyStep, follow, goesOn, MAKING_MS, RENEW_MS, stands, step, strays, underWay, type HalvesSeen, type LastSeen, type Seen } from "../src/rules.ts";
 
 export const FILE = new URL("../vectors/v1.json", import.meta.url);
 
@@ -188,25 +188,40 @@ const straysCases = [
 
 /** The names of a server's last changes: `count` of them, up to `change`. */
 const names = (change: number, count = Math.min(change, 64), letter = "m") => Array.from({ length: count }, (_, i) => `${letter}${change - count + 1 + i}`);
-const third: LastSeen = { change: 3, mark: "m3", at: NOW - 1000 };
-const followCases: { name: string; seen: LastSeen | null; server: { now: number; change: number; marks: string[] } }[] = [
-  { name: "nothing seen yet", seen: null, server: { now: NOW, change: 1, marks: names(1) } },
-  { name: "nor anything there", seen: null, server: { now: NOW, change: 0, marks: [] } },
-  { name: "no news", seen: third, server: { now: NOW, change: 3, marks: names(3) } },
-  { name: "another change after it", seen: third, server: { now: NOW, change: 4, marks: names(4) } },
-  { name: "a backup of before it", seen: third, server: { now: NOW, change: 2, marks: names(2) } },
-  { name: "a backup on which others went on changing things, as many as there were", seen: third, server: { now: NOW, change: 3, marks: [...names(2), "x3"] } },
-  { name: "and more", seen: third, server: { now: NOW, change: 9, marks: [...names(2), ...names(9, 7, "x")] } },
-  { name: "it was away already", seen: { ...third, away: NOW - AWAY_MS + 1 }, server: { now: NOW, change: 9, marks: [...names(2), ...names(9, 7, "x")] } },
-  { name: "for a week: that one is taken for good", seen: { ...third, away: NOW - AWAY_MS }, server: { now: NOW, change: 9, marks: [...names(2), ...names(9, 7, "x")] } },
-  { name: "the right one came back, as it was", seen: { ...third, away: NOW - 5000 }, server: { now: NOW, change: 3, marks: names(3) } },
-  { name: "a server that lost everything", seen: third, server: { now: NOW, change: 0, marks: [] } },
-  { name: "and stays so", seen: { ...third, away: NOW - AWAY_MS }, server: { now: NOW, change: 0, marks: [] } },
-  { name: "sixty-three changes later its name is the oldest", seen: third, server: { now: NOW, change: 66, marks: names(66) } },
-  { name: "sixty-four later it is gone, and nothing is wrong", seen: third, server: { now: NOW, change: 67, marks: names(67) } },
-  { name: "sixty-three later it isn't there, and it should be", seen: third, server: { now: NOW, change: 66, marks: names(66, 64, "x") } },
-  { name: "a server that names fewer, with more changes than those after it", seen: third, server: { now: NOW, change: 9, marks: names(9, 6, "x") } },
-  { name: "and with as many as it names", seen: third, server: { now: NOW, change: 9, marks: names(9, 7, "x") } },
+const third: LastSeen = { change: 3, mark: "m3", at: NOW - 1000, ways: ["code2", "copy1"] };
+const [same, others] = [third.ways, ["code8", "copy1"]];
+const followCases: { name: string; seen: LastSeen | null; server: { now: number; change: number; marks: string[]; ways: string[] } }[] = [
+  { name: "nothing seen yet", seen: null, server: { now: NOW, change: 1, marks: names(1), ways: others } },
+  { name: "nor anything there", seen: null, server: { now: NOW, change: 0, marks: [], ways: [] } },
+  { name: "no news", seen: third, server: { now: NOW, change: 3, marks: names(3), ways: same } },
+  { name: "no news, but the ways back weren't written down", seen: { ...third, ways: [] }, server: { now: NOW, change: 3, marks: names(3), ways: same } },
+  { name: "another change after it", seen: third, server: { now: NOW, change: 4, marks: names(4), ways: others } },
+  { name: "a backup of before it", seen: third, server: { now: NOW, change: 2, marks: names(2), ways: same } },
+  { name: "a backup on which others went on changing things, as many as there were", seen: third, server: { now: NOW, change: 3, marks: [...names(2), "x3"], ways: others } },
+  { name: "and more", seen: third, server: { now: NOW, change: 9, marks: [...names(2), ...names(9, 7, "x")], ways: others } },
+  { name: "it was away already", seen: { ...third, away: NOW - AWAY_MS + 1 }, server: { now: NOW, change: 9, marks: [...names(2), ...names(9, 7, "x")], ways: others } },
+  { name: "for a week: that one is taken for good", seen: { ...third, away: NOW - AWAY_MS }, server: { now: NOW, change: 9, marks: [...names(2), ...names(9, 7, "x")], ways: others } },
+  { name: "the right one came back, as it was", seen: { ...third, away: NOW - 5000 }, server: { now: NOW, change: 3, marks: names(3), ways: same } },
+  { name: "a server that lost everything", seen: third, server: { now: NOW, change: 0, marks: [], ways: [] } },
+  { name: "and stays so", seen: { ...third, away: NOW - AWAY_MS }, server: { now: NOW, change: 0, marks: [], ways: [] } },
+  { name: "sixty-three changes later its name is the oldest", seen: third, server: { now: NOW, change: 66, marks: names(66), ways: others } },
+  { name: "sixty-four later it is gone, and nothing is wrong", seen: third, server: { now: NOW, change: 67, marks: names(67), ways: others } },
+  { name: "sixty-three later it isn't there, and it should be", seen: third, server: { now: NOW, change: 66, marks: names(66, 64, "x"), ways: others } },
+  { name: "a server that names fewer, with more changes than those after it", seen: third, server: { now: NOW, change: 9, marks: names(9, 6, "x"), ways: others } },
+  { name: "and with as many as it names", seen: third, server: { now: NOW, change: 9, marks: names(9, 7, "x"), ways: others } },
+];
+
+const standsCases: { name: string; key: { known?: true; first?: number }; seenAt: number | null; since: number }[] = [
+  { name: "known to be the account's, and the server's was there before this device last looked", key: { known: true }, seenAt: NOW, since: NOW - 1000 },
+  { name: "the same, in that very moment", key: { known: true }, seenAt: NOW, since: NOW },
+  { name: "the server's is news", key: { known: true }, seenAt: NOW, since: NOW + 1 },
+  { name: "only heard of on another server", key: {}, seenAt: NOW, since: NOW - 1000 },
+  { name: "nothing seen of any server", key: { known: true }, seenAt: null, since: NOW - 1000 },
+  { name: "a first key, and one that the account had before", key: { known: true, first: NOW - 1000 }, seenAt: NOW, since: NOW - 1001 },
+  { name: "a first key, and one that came with it", key: { known: true, first: NOW - 1000 }, seenAt: NOW, since: NOW - 1000 },
+  { name: "a first key, and one that came after it", key: { known: true, first: NOW - 1000 }, seenAt: NOW, since: NOW - 999 },
+  { name: "a first key, and one that is news", key: { known: true, first: NOW - 1000 }, seenAt: NOW, since: NOW + 1 },
+  { name: "a first key made on another server than the known one", key: { first: NOW - 1000 }, seenAt: NOW, since: NOW - 999 },
 ];
 
 export async function vectors() {
@@ -249,6 +264,7 @@ export async function vectors() {
     copySteps: copySteps.map((s) => ({ ...s, then: copyStep(s) })),
     strays: straysCases.map((s) => ({ ...s, then: strays(s.halves, s.copies, s.ended) })),
     follow: followCases.map((c) => ({ ...c, goesOn: goesOn(c.seen, c.server), then: follow(c.seen, c.server) })),
+    stands: standsCases.map((c) => ({ ...c, then: stands(c.key, c.seenAt === null ? null : { ...third, at: c.seenAt }, c.since) })),
     underWay: [0, MAKING_MS - 1, MAKING_MS, 1 - MAKING_MS, -MAKING_MS, NOW].map((ago) => ({ madeAt: NOW - ago, now: NOW, then: underWay(NOW - ago, NOW) })),
   };
 }

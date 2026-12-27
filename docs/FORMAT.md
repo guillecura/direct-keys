@@ -98,6 +98,49 @@ dk1a.<key id>.<copy id>.<version>.<made at, ms>.<b64u(half A)>.<b64u(first 6 byt
 The two numbers are in decimal, up to fifteen digits, with none in front for nothing. The checksum is there to tell a
 damaged entry from another copy's. It proves nothing: the copy's check does.
 
+## What a device keeps
+
+One text, in the device's own store: the Keychain, a file under a key of the Android Keystore, whatever a page gives. It never
+leaves the device, but it outlives the version that wrote it, so it is a format as well. The three clients write it alike, and
+[vectors/kept.json](../vectors/kept.json) has one that each of them wrote, for every version to read.
+
+```json
+{
+  "v": 1,
+  "current": "<key id>",
+  "keys": [
+    {
+      "id": "<key id>", "root": "<b64u(root key)>",
+      "code": { "id": "<code id>", "at": 1764700060000, "mark": "<name of a change>" },
+      "asked": ["<code id>"], "unused": true, "known": true, "first": 1764700000000
+    }
+  ],
+  "making": {
+    "what": "key", "keyId": "<key id>", "root": "<b64u(root key)>", "brought": false, "replaces": "<key id>",
+    "copy": { "id": "<copy id>", "version": 1, "place": "…", "entry": "dk1a.…", "half": "<b64u(half B)>", "proof": "…", "sealed": "dk1.…" }
+  },
+  "seen": { "change": 3, "mark": "<name of a change>", "at": 1764700180000, "ways": ["<copy or code id>"], "away": 1764786580000 }
+}
+```
+
+- `current` is the account's key as this device last knew it, one of `keys`; null when the account went on to one that isn't
+  here.
+- `keys` are all the root keys on the device. `code` is the newest recovery code of that key that this device has heard of: when
+  it was made, and the server's last change then. `asked` are codes it sent, and never heard whether they were taken. `unused`
+  is a key made for a request that was never answered. `known`: it was the account's on the server this device knew, or this
+  device put it in the place of another. `first`: it is the first that the account had on that server, and since when it is.
+- `making` is what is under way, null when nothing is: a key (`brought` when it may have sealed something already, `replaces`
+  the one it takes the place of, or null), or, with `what` `"copy"`, a copy of the key `keyId`.
+- `seen` is the server this device knows: how many changes there had been at its last look (`at`), the last one's name, the ways
+  back that there were (its recovery code and its copies in use), and since when another is in its place (`away`).
+
+Times are the server's clock. Of a key, only `id` and `root` are always there.
+
+**Whoever reads it drops what it doesn't understand, and never a key.** A field that is missing, or isn't what it should be,
+counts as not there: what it said is heard again from the server. But an id or a root that can't be read, in `keys` or in a
+`making` that has a `root`, leaves the whole text unread and as it is (`storage_failed`), and so does another `v`. That is never
+taken as "no key", nor written over.
+
 ## The app's keys
 
 `HKDF(root key, info = ctx("app", name))`: one for each use, by its name.

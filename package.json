@@ -56,7 +56,7 @@
   },
   "files": [
     "dist",
-    "vectors",
+    "vectors/v1.json",
     "README.md",
     "LICENSE",
     "skills"
