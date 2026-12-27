@@ -1,0 +1,507 @@
+/**
+ * The HTTP API (docs/API.md) as one `fetch(request) → response`, for anything that speaks Request and Response:
+ * Supabase's Edge Functions, Deno, Bun, Cloudflare Workers, Vercel and Netlify functions, and Node with the few lines
+ * of examples/node.
+ *
+ *   const server = createKeyServer({ store: postgresJsStore(sql), authorize });
+ *   Deno.serve((req) => server.fetch(req));
+ *
+ * It keeps half B and the sealed copies of each person's root key, and hands them back only to that person, in a
+ * session that signed in minutes ago, to a device that proves it holds the other half. It can open none of it.
+ */
+
+import { fromB64url } from "./bytes.ts";
+import { checkOf, isId, isSealed, isUserId, isVersion, KEY_BYTES, PROOF_BYTES } from "./format.ts";
+import {
+  changeCode, changeCopies, currentKey, deleted, emptyRecord, handedOver, isSpent, matching, setKey, swept,
+  type Asked, type Change, type KeyRecord, type NewCode, type NewCopy, type Refusal, type StoredKey, type Terms,
+} from "./record.ts";
+import type { KeyStore } from "./store.ts";
+
+/** Whose request it is, as the app's own sign-in says it. */
+export interface Session {
+  /** The person's id: the same text the apps give their client. */
+  userId: string;
+  /**
+   * When the person behind this session last signed in (a Date, or milliseconds): typed a code, a password, a passkey.
+   * Not when its token was issued, since a refreshed token is new and nobody signed in. Without it nothing is
+   * released.
+   */
+  signedInAt?: number | Date | null;
+}
+
+/** Something that happened to a person's key, for the app's own log and to tell the person. Never with a half or a proof. */
+export interface KeyEvent {
+  type:
+    /** The account's first key. */
+    | "created"
+    /** Another key in place of the account's (the person started over): the earlier one waits out its time. */
+    | "replaced"
+    /** A key given up is the account's again. */
+    | "taken_back"
+    /** Half B, or the code's copy, handed over: a device has opened the key, or is about to. Tell the person. */
+    | "released"
+    /** Asked for and not given (`reason`): an old session, a proof that matches nothing, too many tries. */
+    | "refused"
+    | "copy_added"
+    | "copies_ended"
+    /** A new recovery code: the one before it stopped working. */
+    | "code_changed"
+    /** Everything the server had was destroyed. */
+    | "deleted";
+  userId: string;
+  at: number;
+  keyId?: string;
+  /** For `released` and `copy_added`: the places the halves are kept in, or `code` for the recovery code's copy. */
+  ways?: string[];
+  reason?: string;
+}
+
+export interface Limit {
+  max: number;
+  windowMs: number;
+}
+
+export interface Limits {
+  /** Releases that gave something (10 an hour). */
+  releases: Limit;
+  /** Releases refused: an old session, a proof that matches nothing (20 an hour). They never use up the ones above. */
+  misses: Limit;
+  /** Copies, codes and keys written (60 an hour). */
+  changes: Limit;
+}
+
+export interface KeyServerOptions {
+  store: KeyStore;
+  /** Whose request it is, from the app's own session; null for nobody. One that throws is nobody. */
+  authorize: (req: Request) => Session | null | undefined | Promise<Session | null | undefined>;
+  /** Where the API answers (`/keys`). */
+  basePath?: string;
+  /** The browser origins allowed to call it (`https://example.com`). Apps need nothing here. */
+  origins?: readonly string[];
+  /** How long after signing in a session may be handed half B, or start over (5 minutes). */
+  freshMs?: number;
+  /** How long a copy that was replaced, or a key given up, can still be restored (30 days). */
+  graceMs?: number;
+  /** Copies in use at once, one for each cloud of the person's (10). One more makes the one used longest ago wait to go. */
+  maxCopies?: number;
+  /** Per person. */
+  limits?: Partial<Limits>;
+  /**
+   * Told of everything that happens to a person's key, with the request for its address and device. For `released` it
+   * is waited for before anything is handed over, and if it throws nothing is (503 `audit_failed`): a release nobody
+   * could write down doesn't happen. Queue the message rather than send it here, and catch your own errors if you
+   * would rather release anyway.
+   */
+  audit?: (event: KeyEvent, req: Request | null) => void | Promise<void>;
+  /** Told of failures worth a look: the store, `authorize` or `audit` throwing. */
+  observe?: (event: { route: string; reason: string; detail?: string }) => void;
+  /** The clock (a test's). */
+  now?: () => number;
+}
+
+export interface KeyServer {
+  fetch(req: Request): Promise<Response>;
+  /** What the server has of a person, as the API's status says it: no halves. */
+  status(userId: string): Promise<Status>;
+  /**
+   * The account is being deleted: destroys half B and everything else kept of the person, so what is left in their
+   * cloud opens nothing. Call it from the app's own deletion. For a day after, nothing is taken for that id (a device
+   * whose token outlived the account would put its key back). False when there was nothing.
+   */
+  deleteUser(userId: string): Promise<boolean>;
+  /** Destroys what is past its wait, and spent counters. Once an hour or a day; answers how many records it changed. */
+  prune(): Promise<number>;
+}
+
+const HOUR = 3_600_000;
+export const DEFAULT_LIMITS: Limits = {
+  releases: { max: 10, windowMs: HOUR },
+  misses: { max: 20, windowMs: HOUR },
+  changes: { max: 60, windowMs: HOUR },
+};
+
+type Failure =
+  | Refusal | "bad_request" | "unauthorized" | "reauth_needed" | "not_found" | "too_large" | "json_only" | "rate_limited" | "audit_failed" | "busy" | "internal";
+
+const STATUS: Record<Failure, number> = {
+  bad_request: 400,
+  unauthorized: 401,
+  reauth_needed: 401,
+  wrong_proof: 403,
+  not_found: 404,
+  conflict: 409,
+  too_many_copies: 409,
+  too_many_keys: 409,
+  last_way: 409,
+  gone: 410,
+  too_large: 413,
+  json_only: 415,
+  rate_limited: 429,
+  internal: 500,
+  audit_failed: 503,
+  busy: 503,
+};
+
+/** What the status says of a key: enough for a device to know whether its half still opens something. */
+export interface KeyStatus {
+  keyId: string;
+  version: number;
+  /** The SHA-256 of the root key's proof: a device tells with it whether the key it holds is this one. */
+  check: string;
+  createdAt: number;
+  endsAt: number | null;
+  /** `check` is the SHA-256 of half A's proof: a device tells with it whether the half in its cloud is this copy's, with nothing released. */
+  copies: { id: string; version: number; check: string; place: string; createdAt: number; releasedAt: number | null; endsAt: number | null }[];
+  code: { id: string; version: number; createdAt: number } | null;
+}
+
+export interface Status {
+  userId: string;
+  /** The server's clock, which `endsAt` is to be read against. */
+  now: number;
+  /** The account's key; null when it has none. */
+  key: KeyStatus | null;
+  /** Keys the person gave up, until each one's `endsAt`. */
+  givenUp: KeyStatus[];
+}
+
+const describeKey = (k: StoredKey): KeyStatus => ({
+  keyId: k.keyId,
+  version: k.version,
+  check: k.check,
+  createdAt: k.createdAt,
+  endsAt: k.endsAt,
+  copies: k.copies.map(({ id, version, check, place, createdAt, releasedAt, endsAt }) => ({ id, version, check, place, createdAt, releasedAt, endsAt })),
+  code: k.code && { id: k.code.id, version: k.code.version, createdAt: k.code.createdAt },
+});
+
+function describe(userId: string, r: KeyRecord, now: number): Status {
+  const key = currentKey(r);
+  return { userId, now, key: key && describeKey(key), givenUp: r.keys.filter((k) => k !== key).map(describeKey) };
+}
+
+const MAX_BODY = 16 * 1024;
+/** Copies and codes one release may ask for: a device's own, and those of the keys given up. */
+const MAX_ASKED = 8;
+/** Every answer to a release is this long, whatever it says. */
+export const RELEASE_BYTES = 4096;
+/** Tries at a write other requests keep getting ahead of. */
+const TRIES = 8;
+
+const PLACE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const isText = (v: unknown, bytes: number): v is string => fromB64url(v, bytes) !== null;
+const object = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
+/** The body as text, or null once it goes over `max` bytes: read no further, whatever its length header said. */
+async function textOf(req: Request, max: number): Promise<string | null> {
+  const reader = req.body?.getReader();
+  if (!reader) return "";
+  const decoder = new TextDecoder();
+  let [text, size] = ["", 0];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    size += value.length;
+    if (size > max) {
+      await reader.cancel();
+      return null;
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+}
+
+const proofCheck = async (v: unknown): Promise<string | null> => {
+  const proof = fromB64url(v, PROOF_BYTES);
+  return proof && checkOf(proof);
+};
+
+/** `{ id, place, half, proof, sealed }`, as a device sends the copy it made: false when it isn't one. */
+async function readCopy(v: unknown): Promise<NewCopy | null | false> {
+  if (v === null || v === undefined) return null;
+  const c = object(v);
+  const check = c && (await proofCheck(c.proof));
+  if (!c || !check || !isId(c.id) || typeof c.place !== "string" || !PLACE.test(c.place) || !isText(c.half, KEY_BYTES) || !isSealed(c.sealed)) return false;
+  return { id: c.id, place: c.place, half: c.half, check, sealed: c.sealed };
+}
+
+async function readNewCode(v: unknown): Promise<NewCode | null | false> {
+  if (v === null || v === undefined) return null;
+  const c = object(v);
+  const check = c && (await proofCheck(c.proof));
+  return c && check && isId(c.id) && isSealed(c.sealed) ? { id: c.id, check, sealed: c.sealed } : false;
+}
+
+async function readAsked(v: unknown): Promise<Asked[] | false> {
+  if (v === null || v === undefined) return [];
+  if (!Array.isArray(v) || v.length > MAX_ASKED) return false;
+  const out: Asked[] = [];
+  for (const item of v) {
+    const a = object(item);
+    const check = a && (await proofCheck(a.proof));
+    if (!a || !check || !isId(a.id)) return false;
+    out.push({ id: a.id, check });
+  }
+  return out;
+}
+
+export function createKeyServer(o: KeyServerOptions): KeyServer {
+  const base = `/${(o.basePath ?? "/keys").replace(/^\/+|\/+$/g, "")}`.replace(/^\/$/, "");
+  const origins = new Set(o.origins ?? []);
+  const clock = o.now ?? Date.now;
+  const freshMs = o.freshMs ?? 5 * 60_000;
+  const limits: Limits = { ...DEFAULT_LIMITS, ...o.limits };
+  const terms = (now: number): Terms => ({ now, graceMs: o.graceMs ?? 30 * 86_400_000, maxCopies: Math.max(1, o.maxCopies ?? 10) });
+
+  const cors = (req: Request): Record<string, string> => {
+    const origin = req.headers.get("origin");
+    if (!origin || !origins.has(origin)) return {};
+    return {
+      "access-control-allow-origin": origin,
+      "access-control-allow-credentials": "true",
+      "access-control-allow-headers": "authorization, content-type",
+      "access-control-allow-methods": "GET, POST, OPTIONS",
+      "access-control-max-age": "600",
+      vary: "origin",
+    };
+  };
+
+  /** `length` fills the body with spaces, which JSON allows at its end, so its size says nothing of what it holds. */
+  const json = (req: Request, status: number, body: unknown, length = 0, headers: Record<string, string> = {}) =>
+    new Response(JSON.stringify(body).padEnd(length, " "), {
+      status,
+      // no-transform: a proxy that compressed the answer would undo the filling.
+      headers: { "content-type": "application/json", "cache-control": "no-store, no-transform", "x-content-type-options": "nosniff", ...cors(req), ...headers },
+    });
+
+  const tell = async (route: string, event: KeyEvent, req: Request | null): Promise<boolean> => {
+    try {
+      await o.audit?.(event, req);
+      return true;
+    } catch (e) {
+      o.observe?.({ route, reason: "audit", detail: (e as Error)?.message });
+      return false;
+    }
+  };
+
+  /** Counts one more; when that goes over the limit, the seconds to wait, and whether it is the first to. */
+  const over = async (userId: string, what: keyof Limits, now: number): Promise<{ seconds: number; first: boolean } | null> => {
+    const { max, windowMs } = limits[what];
+    const count = await o.store.hit(`${what}:${userId}`, windowMs, now);
+    return count <= max ? null : { seconds: Math.ceil((Math.floor(now / windowMs) * windowMs + windowMs - now) / 1000), first: count === max + 1 };
+  };
+
+  const session = async (req: Request, route: string): Promise<{ userId: string; signedInAt: number } | null> => {
+    let s: Session | null | undefined;
+    try {
+      s = await o.authorize(req);
+    } catch (e) {
+      o.observe?.({ route, reason: "authorize", detail: (e as Error)?.message });
+      return null;
+    }
+    if (!s) return null;
+    if (!isUserId(s.userId)) {
+      o.observe?.({ route, reason: "user_id", detail: "authorize gave a user id that isn't 1 to 256 bytes of text" });
+      return null;
+    }
+    const at = s.signedInAt instanceof Date ? s.signedInAt.getTime() : s.signedInAt;
+    if (typeof at === "number" && at > 1e8 && at < 1e11) {
+      o.observe?.({ route, reason: "signed_in_at", detail: "signedInAt looks like seconds: it is milliseconds, so this session is taken for an old one" });
+    }
+    return { userId: s.userId, signedInAt: typeof at === "number" && Number.isFinite(at) ? at : -Infinity };
+  };
+
+  /** Signed in lately. A minute ahead is a clock that is off; more isn't a time anybody signed in at. */
+  const fresh = (signedInAt: number, now: number) => signedInAt <= now + 60_000 && now - signedInAt <= freshMs;
+
+  /** One change to a person's record, tried again over whatever another request wrote first. */
+  const edit = async (userId: string, now: number, change: (r: KeyRecord) => Change): Promise<{ ok: true; before: KeyRecord; record: KeyRecord } | { ok: false; reason: Failure }> => {
+    for (let i = 0; i < TRIES; i += 1) {
+      const found = await o.store.read(userId);
+      const before = swept(found?.record ?? emptyRecord(), now);
+      const next = change(before);
+      if (!next.ok) return next;
+      if (!next.record) return { ok: true, before, record: before };
+      if (await o.store.write(userId, next.record, found?.rev ?? null)) return { ok: true, before, record: next.record };
+    }
+    return { ok: false, reason: "busy" };
+  };
+
+  async function handle(req: Request): Promise<Response> {
+    const url = new URL(req.url);
+    if (base && url.pathname !== base && !url.pathname.startsWith(`${base}/`)) return json(req, 404, { error: "not_found" });
+    const path = url.pathname.slice(base.length).replace(/\/+$/, "") || "/";
+    const route = `${req.method} ${path}`;
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors(req) });
+    // Every answer to a release has the same length, so the traffic doesn't say whether anything was handed over.
+    const length = path === "/release" ? RELEASE_BYTES : 0;
+    const fail = (reason: Failure, headers: Record<string, string> = {}) => json(req, STATUS[reason], { error: reason }, length, headers);
+    const wait = (late: { seconds: number }) => fail("rate_limited", { "retry-after": String(late.seconds) });
+    if (!["GET /", "POST /key", "POST /copies", "POST /code", "POST /release"].includes(route)) return fail("not_found");
+
+    const now = clock();
+    const who = await session(req, route);
+    if (!who) return fail("unauthorized");
+    const { userId } = who;
+
+    if (route === "GET /") {
+      const record = swept((await o.store.read(userId))?.record ?? emptyRecord(), now);
+      return record.deletedAt === null ? json(req, 200, describe(userId, record, now)) : fail("gone");
+    }
+
+    // A form is what another site can make a browser send without asking first: JSON only.
+    if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) return fail("json_only");
+    if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) return fail("too_large");
+    const text = await textOf(req, MAX_BODY);
+    if (text === null) return fail("too_large");
+    let b: Record<string, unknown> | null;
+    try {
+      b = object(JSON.parse(text));
+    } catch {
+      b = null;
+    }
+    if (!b) return fail("bad_request");
+
+    if (route === "POST /release") {
+      const [copies, codes] = [await readAsked(b.copies), await readAsked(b.codes)];
+      if (!copies || !codes || copies.length + codes.length === 0) return fail("bad_request");
+      /** Not given, and counted: the app is told until the limit, once when it is reached, and no more after. */
+      const refused = async (reason: "reauth_needed" | "no_match" | "rate_limited") => {
+        const late = await over(userId, "misses", now);
+        if (!late || late.first) await tell(route, { type: "refused", userId, at: now, reason: late ? "rate_limited" : reason }, req);
+        return late;
+      };
+      // Before the record is looked at: an old session is told the same whether or not there is a key.
+      if (!fresh(who.signedInAt, now)) {
+        if (who.signedInAt === -Infinity) o.observe?.({ route, reason: "signed_in_at", detail: "authorize gave no signedInAt, so nothing is released" });
+        const late = await refused("reauth_needed");
+        return late ? wait(late) : fail("reauth_needed");
+      }
+      let counted = false;
+      for (let i = 0; i < TRIES; i += 1) {
+        const found = await o.store.read(userId);
+        const record = swept(found?.record ?? emptyRecord(), now);
+        const got = matching(record, { copies, codes });
+        if (!found || !got.keyId) {
+          const late = await refused("no_match");
+          if (late) return wait(late);
+        } else {
+          const late = counted ? null : await over(userId, "releases", now);
+          if (late) {
+            if (late.first) await tell(route, { type: "refused", userId, at: now, reason: "rate_limited" }, req);
+            return wait(late);
+          }
+          counted = true;
+          // Written down first, twice: when each copy was handed over, and the app's own log.
+          if (!(await o.store.write(userId, handedOver(record, got, now), found.rev))) continue;
+          const ways = [...got.copies.flatMap((c) => (c ? [c.place] : [])), ...got.codes.flatMap((c) => (c ? ["code"] : []))];
+          if (!(await tell(route, { type: "released", userId, at: now, keyId: got.keyId, ways }, req))) return fail("audit_failed");
+        }
+        return json(req, 200, {
+          copies: copies.map(({ id }, n) => ({ id, half: got.copies[n]?.half ?? null, sealed: got.copies[n]?.sealed ?? null })),
+          codes: codes.map(({ id }, n) => ({ id, sealed: got.codes[n]?.sealed ?? null })),
+        }, length);
+      }
+      return fail("busy");
+    }
+
+    // From here on, changes. Only starting over asks for a recent sign-in: the rest ask for the root key's proof.
+    const check = await proofCheck(b.proof);
+    if (!check || !isId(b.keyId)) return fail("bad_request");
+    const keyId = b.keyId;
+    const late = await over(userId, "changes", now);
+    if (late) return wait(late);
+
+    if (route === "POST /key") {
+      const [copy, code] = [await readCopy(b.copy), await readNewCode(b.code)];
+      const replaces = b.replaces ?? null;
+      if (copy === false || code === false || (replaces !== null && !isId(replaces)) || replaces === keyId) return fail("bad_request");
+      if (replaces !== null && !fresh(who.signedInAt, now)) {
+        await tell(route, { type: "refused", userId, at: now, reason: "reauth_needed" }, req);
+        return fail("reauth_needed");
+      }
+      const r = await edit(userId, now, (record) => setKey(record, { keyId, check, copy, code, replaces }, terms(now)));
+      if (!r.ok) return fail(r.reason);
+      if (r.record !== r.before) {
+        const type = !replaces ? "created" : r.before.keys.some((k) => k.keyId === keyId) ? "taken_back" : "replaced";
+        await tell(route, { type, userId, at: now, keyId, ...(copy ? { ways: [copy.place] } : {}) }, req);
+      }
+      return json(req, 200, { status: describe(userId, r.record, now), copy: echo(r.record, copy) });
+    }
+
+    if (!isVersion(b.version)) return fail("bad_request");
+    const version = b.version;
+
+    if (route === "POST /copies") {
+      const copy = await readCopy(b.copy);
+      const end = b.end === "all" ? "all" : (b.end ?? []);
+      const when = b.when ?? "later";
+      if (copy === false || (end !== "all" && !(Array.isArray(end) && end.length <= 64 && end.every(isId))) || (when !== "later" && when !== "now")) return fail("bad_request");
+      const r = await edit(userId, now, (record) => changeCopies(record, { keyId, check, version, copy, end: end as string[] | "all", when }, terms(now)));
+      if (!r.ok) {
+        if (r.reason === "wrong_proof") await tell(route, { type: "refused", userId, at: now, keyId, reason: "wrong_proof" }, req);
+        return fail(r.reason);
+      }
+      if (r.record !== r.before) {
+        if (copy) await tell(route, { type: "copy_added", userId, at: now, keyId, ways: [copy.place] }, req);
+        if (end === "all" || end.length) await tell(route, { type: "copies_ended", userId, at: now, keyId }, req);
+      }
+      return json(req, 200, { status: describe(userId, r.record, now), copy: echo(r.record, copy) });
+    }
+
+    const code = await readNewCode(b.code);
+    if (!code) return fail("bad_request");
+    const r = await edit(userId, now, (record) => changeCode(record, { keyId, check, version, code }, { now }));
+    if (!r.ok) {
+      if (r.reason === "wrong_proof") await tell(route, { type: "refused", userId, at: now, keyId, reason: "wrong_proof" }, req);
+      return fail(r.reason);
+    }
+    if (r.record !== r.before) await tell(route, { type: "code_changed", userId, at: now, keyId }, req);
+    return json(req, 200, { status: describe(userId, r.record, now) });
+  }
+
+  /** The copy just sent, as it is kept: the device opens it with what its cloud gives back before it counts on it. */
+  const echo = (record: KeyRecord, copy: NewCopy | null) => {
+    const kept = copy && currentKey(record)?.copies.find((c) => c.id === copy.id);
+    return kept ? { id: kept.id, version: kept.version, half: kept.half, sealed: kept.sealed } : null;
+  };
+
+  return {
+    async fetch(req) {
+      try {
+        return await handle(req);
+      } catch (e) {
+        const { pathname } = new URL(req.url);
+        o.observe?.({ route: `${req.method} ${pathname}`, reason: "internal", detail: (e as Error)?.message });
+        return json(req, 500, { error: "internal" }, pathname.endsWith("/release") ? RELEASE_BYTES : 0);
+      }
+    },
+    async status(userId) {
+      const now = clock();
+      return describe(userId, swept((await o.store.read(userId))?.record ?? emptyRecord(), now), now);
+    },
+    async deleteUser(userId) {
+      const now = clock();
+      for (let i = 0; i < TRIES; i += 1) {
+        const found = await o.store.read(userId);
+        if (!(await o.store.write(userId, deleted(now), found?.rev ?? null))) continue;
+        const had = !!found && found.record.keys.length > 0;
+        if (had) await tell("deleteUser", { type: "deleted", userId, at: now }, null);
+        return had;
+      }
+      throw new Error("direct-keys: the record kept changing while the account was being deleted; try again");
+    },
+    async prune() {
+      const now = clock();
+      let changed = 0;
+      for (const userId of await o.store.due(now, 1000)) {
+        const found = await o.store.read(userId);
+        if (!found) continue;
+        const next = swept(found.record, now);
+        const ok = isSpent(next, now) ? await o.store.remove(userId, found.rev) : await o.store.write(userId, next, found.rev);
+        if (ok) changed += 1;
+      }
+      await o.store.pruneHits(now);
+      return changed;
+    },
+  };
+}
