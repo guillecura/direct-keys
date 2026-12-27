@@ -83,7 +83,7 @@ The format, byte for byte, is in [docs/FORMAT.md](docs/FORMAT.md), with what a r
 
 Read these before you rely on it:
 
-- **The two places are only as separate as the accounts behind them.** If people sign in to your app with Google, or with a code sent to a Gmail address, whoever takes over that Google account can sign in *and* may restore that Google cloud. The same goes for Apple and Huawei. Block Store's backup and the iCloud Keychain also ask for the old device's screen lock; HUAWEI Drive is encrypted by Huawei, who doesn't say who holds the key. Asking for something else in `authorize` before a release (a second factor) separates them again.
+- **The two places are only as separate as the accounts behind them.** If people sign in to your app with Google, or with a code sent to a Gmail address, whoever takes over that Google account can sign in *and* may restore that Google cloud. The same goes for Apple and Huawei. Block Store's cloud copy, when the phone has a screen lock, and the iCloud Keychain are end to end encrypted, so the account alone doesn't open them; HUAWEI Drive is encrypted by Huawei, who doesn't say who holds the key. Asking for something else in `authorize` before a release (a second factor) separates them again.
 - **It protects from your server, not from your app.** Whoever can ship an update of the app can ship one that sends the key away. In a browser that is every page load: the code that opens the key comes from the server it is protected from.
 - **A server that lies** can refuse, delete, or bring back an older copy of the same person's; it can't read, nor make a phone take one key for another. A phone that has the key notices most of it; a new one can't tell an old answer from a new one.
 - **If somebody had both halves, new halves don't help**: they have the root key. Start over, and seal the data again with the new one.
@@ -225,7 +225,7 @@ case .empty: break
 }
 ```
 
-The half is a synchronizable Keychain item, and the root key one of this device only, readable after the first unlock. No capability is needed, except for a Keychain access group when a Mac app or an extension shares the halves (`ICloudKeychain(accessGroup:)`). Nothing tells an app whether iCloud Keychain is on, and on a new iPhone it can take a while to bring the half: `locked(.noHalf)` may open by itself later.
+The half is a synchronizable Keychain item, and the root key one of this device only, readable after the first unlock. An iPhone app needs no capability for it; a Mac app has to be signed with an application identifier, and one that shares the halves with it, or with an extension, takes a Keychain access group (`ICloudKeychain(accessGroup:)`). Nothing tells an app whether iCloud Keychain is on, and on a new iPhone it can take a while to bring the half: `locked(.noHalf)` may open by itself later.
 
 ### Android
 
