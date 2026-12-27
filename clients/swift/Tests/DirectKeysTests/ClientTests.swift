@@ -70,6 +70,24 @@ struct PoweredCloud: PersonalStore {
     func remove(id: String, account: String) async throws { try power.use(); try await inner.remove(id: id, account: account) }
 }
 
+/// A cloud that says no to whoever asks what it has.
+struct RefusingCloud: PersonalStore {
+    struct No: Error {}
+    let inner: MemoryPersonalStore
+    var place: String { inner.place }
+    func list(account: String) async throws -> [PersonalEntry] { throw No() }
+    func add(_ entry: PersonalEntry, account: String) async throws { try await inner.add(entry, account: account) }
+    func remove(id: String, account: String) async throws { try await inner.remove(id: id, account: account) }
+}
+
+/// A way a phone may find things, and what the TypeScript client says and leaves from there (test/ways.ts).
+private struct Way: Decodable {
+    let account: Int
+    let cloud, has, uses, call, brings: String
+    let create, fresh: Bool
+    let said, left: String
+}
+
 /// `open()`, and all it ends up saying: with the key on the device, what the server and the cloud say once it was handed
 /// over.
 private func full(_ keys: DirectKeys, create: Bool = true, adopt: Data? = nil) async throws -> Opened {
@@ -578,6 +596,95 @@ final class ClientTests: XCTestCase {
         // Or the person says that there is none.
         try await put("nothing")
         try await expect(try opened(try await device(cloud).startOver()).how, .created)
+    }
+
+    /// Each call, from every way a phone may find things: it says what the TypeScript client says there, and leaves the
+    /// same behind it.
+    func testFromEveryWayAPhoneMayFindThingsItSaysWhatTheOthersSay() async throws {
+        let ways = try JSONDecoder().decode([Way].self, from: try await server.control("POST", "ways"))
+        XCTAssertGreaterThan(ways.count, 3000)
+        for account in 0...2 {
+            // The account as another phone made it, once, and put back as it was for each.
+            userId = UUID().uuidString.lowercased()
+            let tag = Format.accountTag(namespace: "default", userId: userId)
+            let made = MemoryPersonalStore()
+            var keys = ["stray": Format.random(32), "new": Format.random(32)]
+            if account > 0 { keys["own"] = try opened(try await full(device(made))).key.bytes }
+            if account > 1 {
+                keys["given"] = keys["own"]
+                keys["own"] = try opened(try await device(made).startOver()).key.bytes
+            }
+            let ids = keys.mapValues { [userId] in Format.keyId($0, userId: userId) }
+            let foreign = Format.Half(keyId: Format.newId(), id: Format.newId(), version: 1, madeAt: try await clock(), personal: Format.random(32))
+            try await keep("base")
+            try await clock(on: 11 * 60_000)
+            for way in ways where way.account == account {
+                try await put("base")
+                var local = Local()
+                for name in way.has.split(separator: " ").map(String.init) { local = local.with(ids[name]!, keys[name]!) }
+                local.current = ids[way.uses]
+                let store = MemoryDeviceStore(way.has.isEmpty ? nil : try JSONEncoder().encode(local))
+                let cloud = MemoryPersonalStore()
+                let holds = way.cloud.split(separator: " ").compactMap { ids[String($0)] }
+                for entry in made.entries where holds.contains(where: entry.text.contains) { try await cloud.add(entry, account: tag) }
+                if way.cloud == "foreign" { try await cloud.add(PersonalEntry(id: foreign.id, text: foreign.entry), account: tag) }
+                if way.cloud == "damaged" { try await cloud.add(PersonalEntry(id: foreign.id, text: String(foreign.entry.dropLast(9))), account: tag) }
+                let personal: (any PersonalStore)? = switch way.cloud {
+                case "none": nil
+                case "refused": RefusingCloud(inner: cloud)
+                default: cloud
+                }
+                let session = "Bearer \(userId)|\(way.fresh ? "now" : "1764700000000")"
+                let phone = DirectKeys(url: server.url!, userId: userId, personal: personal, device: store) { ["Authorization": session] }
+                let name = { (id: String) in ids.first { $0.value == id }?.key ?? "another" }
+                let said = try await answer(phone, way, keys, name)
+                let after = try store.read().map { try JSONDecoder().decode(Local.self, from: $0) } ?? Local()
+                let left = left(after, try await phone.status(), name)
+                XCTAssertEqual([said, left], [way.said, way.left], "\(way)")
+            }
+        }
+    }
+
+    private func answer(_ phone: DirectKeys, _ way: Way, _ keys: [String: Data], _ name: (String) -> String) async throws -> String {
+        do {
+            switch way.call {
+            case "open": return said(try await full(phone, create: way.create, adopt: keys[way.brings]), name)
+            case "startOver": return said(try await phone.startOver(), name)
+            case "openOlder": return said(try await phone.openOlder(), name)
+            case "forget":
+                guard case .kept(let last) = try await phone.forget() else { return "forgotten" }
+                return (["kept"] + last.map(name)).joined(separator: " ")
+            case "code": try await phone.save(phone.newCode())
+            case "rotate": try await phone.rotate()
+            case "rotate everywhere now": try await phone.rotate(everywhere: true, now: true, withoutCode: true)
+            default: return said(try await phone.takeBack(RootKey(bytes: keys[String(way.call.dropFirst(5))]!)), name)
+            }
+            return "done"
+        } catch let error as DirectKeysError {
+            return error.reason
+        }
+    }
+
+    /// Both as test/ways.ts writes them.
+    private func said(_ r: Opened, _ name: (String) -> String) -> String {
+        let what: [String] = switch r {
+        case .open(let o):
+            ["open", name(o.key.id), o.how.rawValue, o.checked ? "checked" : "unchecked", o.problem ?? "fine", o.personal.rawValue, "code \(o.code.map(String.init) ?? "null")"]
+        case .locked(let l): ["locked", l.why.rawValue, l.problem ?? "fine", "code \(l.code)"]
+        case .later(let reason, _, _): ["later", reason]
+        case .signIn: ["sign-in"]
+        case .empty: ["empty"]
+        }
+        let older = r.older.map { k in
+            [name(k.id), k.key == nil ? nil : "here", k.until == nil ? nil : "until", k.half ? "half" : nil, k.code ? "code" : nil].compactMap { $0 }.joined(separator: "+")
+        }
+        return (what + ["|"] + older).joined(separator: " ")
+    }
+
+    private func left(_ local: Local, _ status: Status, _ name: (String) -> String) -> String {
+        func names(_ ids: [String]) -> String { ids.isEmpty ? "none" : ids.map(name).sorted().joined(separator: " ") }
+        return "phone: \(names(local.keys.map(\.id))), uses \(local.current.map(name) ?? "none"); "
+            + "account: \(status.key.map { name($0.keyId) } ?? "none"), given up \(names(status.givenUp.map(\.keyId)))"
     }
 
     func testARotationThatFailedIsntDoneLater() async throws {

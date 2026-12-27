@@ -63,7 +63,7 @@ root key: 32 random bytes, made on the phone. The app's keys come from it.
 - **Your server is told before it happens** (`audit`), so the app can write to the person: "your key was opened on a new phone".
 - **A phone that has the key waits for nobody.** `open()` hands it over at once, with no network, a session that ended or a cloud that hangs, and asks meanwhile.
 - **Every copy is added beside the others, never over one.** A half may be the only one left: a wrong half, a damaged one or one from another cloud account is told apart, left where it is, and a phone that has the key puts a good one beside it. A copy that was replaced can still be opened for 30 days, because nobody can know whether the new half has reached the cloud yet.
-- **It survives stopping anywhere.** What a phone is about to do is written down before it starts, so one that dies halfway goes on with the same thing. The tests cut the power at every read and write of each call that changes something, start a phone in more than a thousand states, and run hundreds of histories at random, with answers lost, requests that arrive late and backups put in the server's place.
+- **It survives stopping anywhere.** What a phone is about to do is written down before it starts, so one that dies halfway goes on with the same thing. The tests cut the power at every read and write of each call that changes something, make each call over every mix of what a phone has, its app brings, the server says and the cloud holds (3,333 cases, and the three clients answer alike in all), and run hundreds of histories at random, with answers lost, requests that arrive late and backups put in the server's place.
 - **Two phones at once** never undo each other: each change names the version it makes, and the one that comes second looks again.
 - **A server put back from a backup** is noticed by a phone that has seen it say more: it keeps the key in use and tells the app (`behind`). And a half leaves the cloud only when the server says that it destroyed its copy, or has just refused it: never for being one it doesn't know.
 
@@ -434,12 +434,12 @@ If the account has another key, the app's own comes back in `older`, and stays o
 
 | Part | |
 | --- | --- |
-| Server, format, TypeScript client | 152 tests on Node 24, and on Deno 2.9 all but seven (the examples', the command line's and the version's): memory and Postgres (PGlite), the attacks, the ways back, more than a thousand states a phone may start in, a power cut at each operation, 450 histories at random. `node:crypto` opens the vectors. The built package went through one whole flow on Bun 1.3, over HTTP. Not run on Workers, nor on a real Supabase project |
-| Swift | 36 tests on a Mac: the vectors, and the client against the real server. The iCloud Keychain takes a signed app, so no half has reached a second device yet |
-| Android | The three modules compile, and 53 tests pass on a computer's JVM: the vectors, the client against the real server, the store over a Keystore made up to fail, and each cloud's adapter without its service. An app with the three, minified by R8, builds. Nothing has run on a phone: the tests of the real Android Keystore are written ([`src/androidTest`](clients/android/src/androidTest)) and wait for one |
+| Server, format, TypeScript client | 152 tests on Node 24, and on Deno 2.9 all but seven (the examples', the command line's and the version's): memory and Postgres (PGlite), the attacks, the ways back, the 3,333 cases [said above](#how-it-works), a power cut at each operation, 450 histories at random. `node:crypto` opens the vectors. The built package went through one whole flow on Bun 1.3, over HTTP. Not run on Workers, nor on a real Supabase project |
+| Swift | 37 tests on a Mac: the vectors, and the client against the real server, where it answers as the TypeScript one does in the 3,333 cases. The iCloud Keychain takes a signed app, so no half has reached a second device yet |
+| Android | The three modules compile, and 54 tests pass on a computer's JVM: the vectors, the client against the real server (the 3,333 cases too), the store over a Keystore made up to fail, and each cloud's adapter without its service. An app with the three, minified by R8, builds. Nothing has run on a phone: the tests of the real Android Keystore are written ([`src/androidTest`](clients/android/src/androidTest)) and wait for one |
 | Block Store | Compiled against Google's library. Not tried on a phone |
 | HUAWEI Drive | Compiled against Huawei's libraries. Not tried on a phone |
-| An independent reading | One, by another agent, with a script for each thing it found; each is now a test ([test/ways-back.test.ts](test/ways-back.test.ts)) |
+| An independent reading | One, by another agent, with a script for each thing it found; each is now a test, most of them in [test/ways-back.test.ts](test/ways-back.test.ts) |
 | A cryptographer's review | Not done. [Where to look first](docs/FORMAT.md#for-whoever-reviews-this) |
 
 ## With an AI agent

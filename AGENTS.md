@@ -16,8 +16,10 @@ changes, its table of what has been tried included. `docs/API.md` is the HTTP co
   client, which the Swift (`clients/swift`) and Kotlin (`clients/android`) ones follow function for function.
 - `clients/android`: the client, and a module for each cloud: `blockstore` (Google), `huawei` (HUAWEI Drive).
 - `vectors/v1.json`, made by `scripts/vectors.ts`: what the three have to give, byte for byte, and to decide alike.
-- `test/serve.ts`: the real server on a port, for the Swift and Kotlin tests. `test/ways-back.test.ts`: every way a key
-  could be lost that somebody found by trying, and histories at random; a new one goes there first, failing.
+- `test/serve.ts`: the real server on a port, for the Swift and Kotlin tests. `test/ways.ts`: every way a phone may find
+  things, and what each call says from there; the three clients go through the same list, and have to answer alike.
+- `test/ways-back.test.ts`: every way a key could be lost that somebody found by trying, and histories at random; a new one
+  goes there first, failing.
 - `examples/`: Supabase, Node. `skills/direct-keys/SKILL.md`: the skill users copy into their projects.
 
 ## Rules

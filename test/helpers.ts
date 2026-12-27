@@ -1,4 +1,4 @@
-import { PGlite } from "@electric-sql/pglite";
+import type { PGlite } from "@electric-sql/pglite";
 import { createKeys, httpKeys, memoryDevice, memoryPersonal, type DeviceStore, type KeyCall, type Keys, type Opened, type PersonalStore } from "../src/client.ts";
 import { createKeyServer, memoryStore, type KeyEvent, type KeyServerOptions, type KeyStore } from "../src/index.ts";
 import { pgStore } from "../src/postgres.ts";
@@ -11,6 +11,8 @@ export const DAY = 86_400_000;
 
 /** One database for a whole test file: starting PGlite is the slow part. */
 export async function pglite(): Promise<PGlite> {
+  // Only here: what the Swift and Kotlin tests run (serve.ts) needs nothing installed.
+  const { PGlite } = await import("@electric-sql/pglite");
   const db = new PGlite();
   await db.waitReady;
   return db;

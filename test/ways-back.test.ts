@@ -9,9 +9,10 @@ import {
   createKeys, httpKeys, KeysError, memoryDevice, memoryPersonal,
   type DeviceStore, type KeyCall, type Keys, type OlderKey, type Opened, type PersonalStore,
 } from "../src/client.ts";
-import { keyId, newId, newKey } from "../src/format.ts";
+import { newId, newKey } from "../src/format.ts";
 import { createKeyServer, type KeyRecord, type KeyStore } from "../src/index.ts";
 import { ANA, bearer, DAY, hex, MINUTE, olderHere, opened, root, T0, world, type Device } from "./helpers.ts";
+import { phoneIn, ways } from "./ways.ts";
 
 type World = ReturnType<typeof world>;
 type Cloud = ReturnType<typeof memoryPersonal>;
@@ -768,64 +769,46 @@ test("the recovery code, a key taken back, one the app brings, a rotation everyw
 
 // MARK: Every way a phone may find things
 
-test("whatever a phone has, its app brings, the server says and the cloud holds: the account's key at hand is used, and none is dropped or left unsaid", async () => {
-  const foreign = world().device();
-  await foreign.open();
-  const damaged = memoryPersonal();
-  for (const [name, text] of (foreign.personal as Cloud).entries) damaged.entries.set(name, text.slice(0, -9));
-  let ways = 0;
-  for (const account of ["none", "one", "one, and another given up"]) {
-    for (const cloud of ["none", "empty", "its", "the given up's", "both", "foreign", "damaged", "refused"]) {
-      for (const has of ["", "own", "given", "stray", "own stray", "given stray", "own given", "own given stray"]) {
-        for (const current of ["", ...has.split(" ").filter(Boolean)]) {
-          for (const brings of ["", "own", "given", "stray", "new"]) {
-            const named = `${has} ${brings} ${cloud === "its" || cloud === "both" ? "own" : ""} ${cloud === "the given up's" || cloud === "both" ? "given" : ""}`;
-            if ((account === "none" && named.includes("own")) || (account !== "one, and another given up" && named.includes("given"))) continue;
-            // Only an account with no key has one to make, and only a half asks for a recent sign-in.
-            for (const create of account === "none" ? [true, false] : [true]) {
-              for (const fresh of ["its", "the given up's", "both"].includes(cloud) ? [true, false] : [true]) {
-                // The account as another phone made it, and what this one has of it.
-                const w = world();
-                const other = w.device();
-                const key: Record<string, Uint8Array> = { stray: newKey(), new: newKey() };
-                if (account !== "none") key.own = opened(await other.open()).key.bytes;
-                if (account === "one, and another given up") [key.given, key.own] = [key.own!, opened(await other.keys.startOver()).key.bytes];
-                const id = Object.fromEntries(await Promise.all(Object.entries(key).map(async ([name, bytes]) => [name, await keyId(new Uint8Array(bytes), ANA)]))) as Record<string, string>;
-                const names = has.split(" ").filter(Boolean);
-                const local = memoryDevice(has ? JSON.stringify({ v: 1, current: id[current] ?? null, keys: names.map((n) => ({ id: id[n], root: b64url(new Uint8Array(key[n]!)) })), making: null, seen: null }) : null);
-                const personal = cloud === "foreign" ? foreign.personal as Cloud : cloud === "damaged" ? damaged : memoryPersonal();
-                for (const [name, text] of (other.personal as Cloud).entries) {
-                  if (cloud === "both" || (cloud === "its" && text.includes(id.own!)) || (cloud === "the given up's" && text.includes(id.given!))) personal.entries.set(name, text);
-                }
-                w.clock.now += 11 * MINUTE;
-                const phone = w.device({
-                  store: local, signedInAt: fresh ? w.clock.now : T0 - DAY,
-                  personal: cloud === "none" ? null : cloud === "refused" ? { ...personal, list: () => Promise.reject(new Error("no")) } : personal,
-                });
-                const adopt = brings ? { adopt: key[brings]! } : {};
-                const way = `account ${account}; cloud ${cloud}; has ${has || "nothing"}, uses ${current || "none"}; brings ${brings || "nothing"}; create ${create}; ${fresh ? "just signed in" : "an old session"}`;
-                const r = await phone.open({ create, ...adopt });
-                const s = await w.server.status(ANA);
-                const atHand = [...names, ...(brings ? [brings] : [])];
-                const kept = (local.text ?? "") + (r.state === "sign-in" ? id[brings] : "");
-                const said = [...r.older.map((k) => k.id), r.state === "open" ? r.key.id : "", r.state === "sign-in" ? id[brings] : ""];
-                for (const n of atHand) assert.ok(kept.includes(id[n]!) && said.includes(id[n]!), `${way}: ${n} is dropped, or not said`);
-                if (r.state !== "sign-in") for (const k of s.givenUp) assert.ok(said.includes(k.keyId), `${way}: nobody hears of the one given up`);
-                if (atHand.includes("own")) assert.equal(r.state === "open" && r.key.id, id.own, `${way}: ${r.state}`);
-                if (account !== "none") assert.equal(s.key!.keyId, id.own, `${way}: another key in its place`);
-                else if (!create && !brings && !current) assert.equal(s.key, null, `${way}: a key was made`);
-                // And the next start says the same.
-                const next = await phone.open({ create, ...adopt });
-                assert.deepEqual([next.state, next.state === "open" && next.key.id], [r.state, r.state === "open" && r.key.id], way);
-                ways += 1;
-              }
-            }
-          }
-        }
+test("from every way a phone may find things, no call loses a key: the account's at hand is used, and each is kept and said", async () => {
+  for (const way of ways) {
+    const { w, phone, id, local, cloud, run } = await phoneIn(way);
+    const r = await run();
+    const s = await w.server.status(ANA);
+    const line = `${JSON.stringify(way)}: ${typeof r === "string" ? r : JSON.stringify("done" in r ? r : [r.state, r.state === "locked" && r.why])}`;
+    const ok = (what: unknown, message: string) => assert.ok(what, `${message}, ${line}`);
+    const has = way.has.split(" ").filter(Boolean);
+    const left = way.call === "forget" && typeof r === "object" && "done" in r && r.done;
+    const next = async () => { const n = await w.device({ personal: way.cloud === "none" ? null : cloud }).open({ create: false }); return n.state === "open" ? n.key.id : n.state; };
+
+    // Nothing at hand is dropped, but by a sign-out that leaves a way to it; and nothing the server has.
+    for (const n of has) ok(left ? (await next()) === id[n] : local.text!.includes(id[n]!), `${n} is lost`);
+    const there = [s.key, ...s.givenUp].map((k) => k?.keyId);
+    const destroyed = way.call === "rotate everywhere now" && r === "done" && has.includes("given") ? "given" : "";
+    for (const n of ["own", "given"]) if (id[n]) assert.equal(there.includes(id[n]), n !== destroyed, `${n} on the server, ${line}`);
+
+    if (typeof r === "object" && "state" in r) {
+      const said = [...r.older.map((k) => k.id), ...(r.state === "open" ? [r.key.id] : [])];
+      for (const n of has) ok(said.includes(id[n]!), `nobody hears of ${n}`);
+      if (r.state !== "sign-in") for (const k of [...s.givenUp.map((g) => g.keyId), ...(way.brings ? [id[way.brings]!] : [])]) ok(said.includes(k), "nobody hears of one");
+      if (r.state === "open") assert.equal(s.key!.keyId, r.key.id, line);
+      if (way.call.startsWith("take ")) assert.equal(r.state === "open" && r.key.id, id[way.call.slice(5)], line);
+      if (way.call === "startOver") ok(r.state === "open" && r.how === "created" && !Object.values(id).includes(r.key.id), "it doesn't start over");
+      if (way.call === "openOlder" && way.cloud.includes("given")) ok(local.text?.includes(id.given!), "the half in the cloud isn't used");
+      if (way.call === "open" || way.call === "openOlder") {
+        if (id.own) assert.equal(s.key!.keyId, id.own, `another key in its place, ${line}`);
+        if (`${way.has} ${way.brings}`.includes("own")) assert.equal(r.state === "open" && r.key.id, id.own, line);
+        if (!way.account && !way.create && !way.brings && !way.uses) assert.equal(s.key, null, `a key was made, ${line}`);
       }
+    } else if (r === "done") {
+      assert.equal(s.key!.keyId, id.own, line);
+      if (way.call !== "code") assert.equal(await next(), id.own, line);
+    }
+    // And the next start uses the account's key, if it is at hand.
+    if (!left) {
+      const again = await phone.open({ create: false });
+      if (s.key && local.text?.includes(s.key.keyId)) assert.equal(again.state === "open" && again.key.id, s.key.keyId, line);
     }
   }
-  assert.ok(ways > 1000, String(ways));
 });
 
 // MARK: Histories at random

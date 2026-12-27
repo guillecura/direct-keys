@@ -8,6 +8,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -17,6 +18,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.UUID
 
 /** The client's flows against the real server, the same as the Swift client's and test/client.test.ts. */
@@ -508,6 +511,108 @@ class DirectKeysTest {
         // Or the person says that there is none.
         put("nothing")
         assertEquals(Opened.How.CREATED, opened(device(cloud).startOver()).how)
+    }
+
+    /**
+     * Each call, from every way a phone may find things: it says what the TypeScript client says there, and leaves the same
+     * behind it (test/ways.ts).
+     */
+    @Test fun fromEveryWayAPhoneMayFindThingsItSaysWhatTheOthersSay() = runBlocking<Unit> {
+        val ways = JSONArray(NodeServer.control("ways")).objects()
+        assertTrue("${ways.size} ways", ways.size > 3000)
+        for (account in 0..2) {
+            // The account as another phone made it, once, and put back as it was for each.
+            userId = UUID.randomUUID().toString()
+            val tag = Format.accountTag("default", userId)
+            val made = MemoryPersonalStore()
+            val keys = mutableMapOf("stray" to Format.random(32), "new" to Format.random(32))
+            if (account > 0) keys["own"] = opened(device(made).full()).key.bytes
+            if (account > 1) {
+                keys["given"] = keys.getValue("own")
+                keys["own"] = opened(device(made).startOver()).key.bytes
+            }
+            val ids = keys.mapValues { Format.keyId(it.value, userId) }
+            val foreign = Format.Half(Format.newId(), Format.newId(), 1, clock(), Format.random(32))
+            keep("base")
+            clock(on = 11 * 60_000)
+            for (way in ways.filter { it.getInt("account") == account }) {
+                put("base")
+                val has = way.getString("has").split(' ').filter { it.isNotEmpty() }
+                val store = MemoryDeviceStore(if (has.isEmpty()) null else Local(ids[way.getString("uses")], has.map { HeldKey(ids.getValue(it), keys.getValue(it).base64Url()) }).json())
+                val holds = way.getString("cloud")
+                val cloud = MemoryPersonalStore()
+                for (entry in made.entries) if (holds.split(' ').any { it in ids && ids.getValue(it) in entry.text }) cloud.add(tag, entry)
+                if (holds == "foreign") cloud.add(tag, PersonalEntry(foreign.id, foreign.entry))
+                if (holds == "damaged") cloud.add(tag, PersonalEntry(foreign.id, foreign.entry.dropLast(9)))
+                val phone = DirectKeys(
+                    userId, keptAlive("Bearer $userId|${if (way.getBoolean("fresh")) "now" else old()}"), store,
+                    if (holds == "none") null else if (holds == "refused") RefusingCloud(cloud) else cloud, tag,
+                )
+                val r = answer(phone, way.getString("call"), way.getBoolean("create"), keys[way.getString("brings")], keys)
+                val name = { id: String -> ids.entries.firstOrNull { it.value == id }?.key ?: "another" }
+                val left = left(store.text?.let { Local.of(it) } ?: Local(), phone.status(), name)
+                assertEquals("$way", listOf(way.getString("said"), way.getString("left")), listOf(said(r, name), left))
+            }
+        }
+    }
+
+    /** A cloud that says no to whoever asks what it has. */
+    private class RefusingCloud(inner: PersonalStore) : PersonalStore by inner {
+        override suspend fun list(account: String): List<PersonalEntry> = throw PersonalStoreException(Reason.REFUSED, "no")
+    }
+
+    /** The calls over connections that stay open: thousands of new ones would leave this machine without ports. */
+    private fun keptAlive(session: String) = Transport { method, path, body ->
+        val connection = URL(NodeServer.url + path).openConnection() as HttpURLConnection
+        connection.requestMethod = method
+        connection.setRequestProperty("Authorization", session)
+        connection.doOutput = body != null
+        if (body != null) {
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.outputStream.use { it.write(body.toByteArray()) }
+        }
+        val status = connection.responseCode
+        Response(status, (if (status < 300) connection.inputStream else connection.errorStream).use { it.readBytes().decodeToString() })
+    }
+
+    /** That call's answer: an [Opened], a [Forgotten], or `done` or why not. */
+    private suspend fun answer(phone: DirectKeys, call: String, create: Boolean, brings: ByteArray?, keys: Map<String, ByteArray>): Any = try {
+        when (call) {
+            "open" -> phone.full(create, brings)
+            "startOver" -> phone.startOver()
+            "openOlder" -> phone.openOlder()
+            "forget" -> phone.forget()
+            "code" -> "done".also { phone.save(phone.newCode()) }
+            "rotate" -> "done".also { phone.rotate() }
+            "rotate everywhere now" -> "done".also { phone.rotate(everywhere = true, now = true, withoutCode = true) }
+            else -> phone.takeBack(RootKey(keys.getValue(call.removePrefix("take "))))
+        }
+    } catch (e: DirectKeysException) {
+        e.reason
+    }
+
+    /** Both as test/ways.ts writes them. */
+    private fun said(r: Any, name: (String) -> String): String {
+        val what = when (r) {
+            is Opened.Open -> listOf("open", name(r.key.id), r.how.name.lowercase(), if (r.checked) "checked" else "unchecked", r.problem ?: "fine", r.personal.name.lowercase(), "code ${r.code}")
+            is Opened.Locked -> listOf("locked", r.why.text, r.problem ?: "fine", "code ${r.code}")
+            is Opened.Later -> listOf("later", r.reason)
+            is Opened.SignIn -> listOf("sign-in")
+            is Opened.Empty -> listOf("empty")
+            is Forgotten.Kept -> return "kept ${r.last.joinToString(" ", transform = name)}".trim()
+            is Forgotten -> return "forgotten"
+            else -> return r.toString()
+        }
+        val older = (r as Opened).older.map { k ->
+            listOfNotNull(name(k.id), k.key?.let { "here" }, k.until?.let { "until" }, if (k.half) "half" else null, if (k.code) "code" else null).joinToString("+")
+        }
+        return (what + "|" + older).joinToString(" ")
+    }
+
+    private fun left(local: Local, status: Status, name: (String) -> String): String {
+        val names = { ids: List<String> -> ids.map(name).sorted().joinToString(" ").ifEmpty { "none" } }
+        return "phone: ${names(local.keys.map { it.id })}, uses ${local.current?.let(name) ?: "none"}; " +
+            "account: ${status.key?.let { name(it.keyId) } ?: "none"}, given up ${names(status.givenUp.map { it.keyId })}"
     }
 
     @Test fun aRotationThatFailedIsntDoneLater() = runBlocking<Unit> {

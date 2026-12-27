@@ -13,6 +13,7 @@
  *   POST /test/hold?user=…, POST /test/held, POST /test/free
  *                                        that person's next GET is answered, and the answer waits to be freed; `held`
  *                                        says when there is one waiting
+ *   POST /test/ways                      every way a phone may find things, and what the TypeScript client says from each
  *   POST /test/keep?user=…&as=…, POST /test/put?user=…&as=…
  *                                        that person's record kept under a name, and put back: the database of another day
  */
@@ -34,15 +35,30 @@ const now = () => Date.now() + ahead;
 const events: KeyEvent[] = [];
 const kept = new Map<string, KeyRecord | null>();
 const store = memoryStore();
+const many = { max: 1e9, windowMs: 3_600_000 };
 const server = createKeyServer({
   store,
   now,
+  // Thousands of calls for the same person, one after another. The limits have their own tests.
+  limits: { releases: many, misses: many, changes: many },
   audit: (e) => void events.push(e),
   authorize: (req) => {
     const [user, at] = (req.headers.get("authorization") ?? "").replace(/^Bearer /, "").split("|");
     return user ? { userId: decodeURIComponent(user), signedInAt: at === "now" ? now() : Number(at) } : null;
   },
 });
+
+/** The ways as test/ways.ts has them, with the TypeScript client's answer (`said`) and what there is after it (`left`). */
+async function answers() {
+  const { left, phoneIn, said, ways } = await import("./ways.ts");
+  const out = [];
+  for (const way of ways) {
+    const p = await phoneIn(way);
+    const r = said(await p.run(), p.id);
+    out.push({ ...way, said: r, left: left(p.local.text ? JSON.parse(p.local.text) : null, await p.w.server.status(p.phone.session.userId), p.id) });
+  }
+  return out;
+}
 
 const http = createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -58,6 +74,7 @@ const http = createServer(async (req, res) => {
     return say(200, { now: now() });
   }
   if (url.pathname === "/test/events") return say(200, events);
+  if (url.pathname === "/test/ways") return say(200, await answers());
   if (url.pathname === "/test/delete") return say(200, { had: await server.deleteUser(asked("user")!) });
   if (url.pathname === "/test/down") return say(200, { down: (down = asked("on") === "1") });
   if (url.pathname === "/test/lose") return say(200, { lose: (lose = true) });
