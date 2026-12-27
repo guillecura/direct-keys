@@ -130,6 +130,13 @@ class VectorsTest {
             val (halves, copies, ended) = listOf("halves", "copies", "ended").map { c.getJSONArray(it).strings() }
             assertEquals(c.getString("name"), c.getJSONArray("then").strings(), Rules.strays(halves, copies, ended))
         }
+        for (c in cases("follow")) {
+            fun seen(of: String) = c.optJSONObject(of)?.let { Rules.LastSeen(it.getLong("change"), it.getString("mark"), it.getLong("at"), it.longOrNull("away")) }
+            val server = c.getJSONObject("server")
+            val marks = server.getJSONArray("marks").strings()
+            assertEquals(c.getString("name"), c.getBoolean("goesOn"), Rules.goesOn(seen("seen"), server.getLong("change"), marks))
+            assertEquals(c.getString("name"), seen("then"), Rules.follow(seen("seen"), server.getLong("now"), server.getLong("change"), marks))
+        }
         for (c in cases("underWay")) assertEquals(c.getBoolean("then"), Rules.underWay(c.getLong("madeAt"), c.getLong("now")))
     }
 
@@ -148,8 +155,9 @@ class VectorsTest {
             Local(null, listOf(key), Making.Key(Format.newId(), Format.random(32).base64Url(), true, null, null)),
             Local(null, emptyList(), Making.Key(Format.newId(), Format.random(32).base64Url(), false, key.id, made)),
             Local(key.id, listOf(key, HeldKey(Format.newId(), Format.random(32).base64Url(), unused = true)), Making.Copy(key.id, made)),
-            Local(key.id, listOf(key), seen = Seen(7, 1_764_700_000_000, Format.newId())),
-            Local(key.id, listOf(key), seen = Seen(7, 1_764_700_000_000, null)),
+            Local(key.id, listOf(key), seen = Rules.LastSeen(7, Format.newId(), 1_764_700_000_000)),
+            Local(key.id, listOf(key), seen = Rules.LastSeen(7, Format.newId(), 1_764_700_000_000, away = 1_764_700_000_001)),
+            Local(key.id, listOf(key.copy(code = Paper(Format.newId(), 1_764_700_000_000, Format.newId()), asked = listOf(Format.newId(), Format.newId())))),
         )
         for (local in kept) assertEquals(local, Local.of(local.json()))
         for (other in listOf("", "{}", "not json", kept[1].json().replace("\"v\":1", "\"v\":2"))) assertNull(other, Local.of(other))

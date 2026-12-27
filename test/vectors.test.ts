@@ -7,7 +7,7 @@ import { fromB64url, utf8, type Bytes } from "../src/bytes.ts";
 import { readCode } from "../src/code.ts";
 import { hkdf, openBox, sealBox } from "../src/crypto.ts";
 import { openWithCode, openWithHalves, readHalf } from "../src/format.ts";
-import { copyStep, step, strays, underWay, type HalvesSeen, type Seen } from "../src/rules.ts";
+import { copyStep, follow, goesOn, step, strays, underWay, type HalvesSeen, type LastSeen, type Seen } from "../src/rules.ts";
 
 const file = readFileSync(FILE, "utf8");
 const v = JSON.parse(file);
@@ -114,6 +114,10 @@ test("the rules decide what the table in rules.ts says", () => {
   for (const c of v.steps as (Seen & { name: string; then: unknown })[]) assert.deepEqual(step(c), c.then, c.name);
   for (const c of v.copySteps as { name: string; halves: HalvesSeen; copies: { id: string; endsAt: number | null }[]; now: number; then: string }[]) assert.equal(copyStep(c), c.then, c.name);
   for (const c of v.strays) assert.deepEqual(strays(c.halves, c.copies, c.ended), c.then, c.name);
+  for (const c of v.follow as { name: string; seen: LastSeen | null; server: { now: number; change: number; marks: string[] }; goesOn: boolean; then: LastSeen | null }[]) {
+    assert.equal(goesOn(c.seen, c.server), c.goesOn, c.name);
+    assert.deepEqual(follow(c.seen, c.server), c.then, c.name);
+  }
   for (const c of v.underWay) assert.equal(underWay(c.madeAt, c.now), c.then, String(c.now - c.madeAt));
 });
 

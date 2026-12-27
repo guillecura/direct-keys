@@ -49,6 +49,38 @@ enum Rules {
         }
     }
 
+    /// What a device remembers of the server, by its clock: how many changes there had been at `at`, and the last one's
+    /// name.
+    struct LastSeen: Codable, Equatable {
+        let change: Int
+        let mark: String
+        let at: Int
+        /// Since when the server isn't the one that had that change.
+        var away: Int?
+    }
+
+    /// Whether the server goes on from what the device saw: it has that change among those it names, which are the last
+    /// ones, or there have been more after it than it names. One that doesn't was put back from a backup, or is another.
+    static func goesOn(_ seen: LastSeen?, change: Int, marks: [String]) -> Bool {
+        guard let seen else { return true }
+        return marks.contains(seen.mark) || change - seen.change >= marks.count
+    }
+
+    /// A server that isn't the one a device knew is taken for good after a week: until then, that one may come back.
+    static let awayFor = 7 * 86_400_000
+
+    /// What to remember after hearing the server: its last change if it goes on, or was taken for good; and since when it
+    /// doesn't.
+    static func follow(_ seen: LastSeen?, now: Int, change: Int, marks: [String]) -> LastSeen? {
+        if var seen, !goesOn(seen, change: change, marks: marks), now - (seen.away ?? now) < awayFor {
+            seen.away = seen.away ?? now
+            return seen
+        }
+        guard let mark = marks.last else { return nil }
+        if let seen, seen.mark == mark, seen.away == nil { return seen }
+        return LastSeen(change: change, mark: mark, at: now)
+    }
+
     /// How long another device may take to make the account's first key: its half goes to the cloud before the server has
     /// the rest.
     static let making = 10 * 60_000

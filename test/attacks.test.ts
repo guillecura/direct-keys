@@ -246,9 +246,8 @@ test("a server that says there is no key: a phone that has it puts it back, and 
 test("a server that names another key doesn't make a device take one for the other: a key's id comes from the key", async () => {
   const { w, phone, cloud, key } = await start();
   const undo = lying(w, "", (b) => ({ ...b, key: { ...b.key, keyId: newId() } }));
-  const r = await phone.open();
-  assert.equal(r.state, "locked");
-  assert.deepEqual(olderHere(r), [key], "what it has, it still has");
+  const r = opened(await phone.open());
+  assert.deepEqual([root(r), r.checked, r.problem], [key, false, "behind"], "it was this one when it last looked: that server isn't the one it knew");
   assert.equal(await locked(w.device({ personal: cloud })), "other-half", "and a half is only for the key it names");
   undo();
   assert.equal(root(await phone.open()), key);

@@ -26,10 +26,11 @@ the repository. Read "What it protects from, and what it doesn't" before promisi
    With the key on the phone it answers at once and brings `check`: handle that answer too, with the same code. Show the
    recovery code (`newCode`, then `save` once the person says they wrote it down) to everybody, and show what comes in
    `older` with an `until`: a key that can still be brought back, until that day.
-4. Call `server.deleteUser(id)` once the account is deleted (never before), then `erase()` on the phone that asked for it,
-   and `server.prune()` from a cron. `gone` is what other phones of a deleted account hear: don't erase on it by yourself.
+4. Call `server.deleteUser(id)` once the account is deleted (never before), then `erase({ confirmed: true })` on the phone
+   that asked for it, only once the project's server has answered that it is (a session that ended isn't that answer), and
+   `server.prune()` from a cron. `gone` is what other phones of a deleted account hear: don't erase on it by yourself.
 5. At a sign-out, `forget()`, and look at its answer: it does nothing when the phone would be the last to have a key. Never
-   `erase()`, which with an ended session takes the account for deleted.
+   `erase()`.
 
 ## Rules
 
@@ -51,11 +52,13 @@ the repository. Read "What it protects from, and what it doesn't" before promisi
 - `startOver()` leaves everything sealed so far without its key, unless a half, the code or a phone brings the earlier one
   back within 30 days. Only after the person was asked, with those words; never as a way out of an error, nor of `lost`.
   To go back to a key there is `takeBack(key)`.
-- `behind` in an answer means that the server's data is older than this phone has seen: tell whoever runs it.
+- `behind` in an answer means that the server isn't the one this phone knew (a backup in its place, another database): tell
+  whoever runs it, and go on. `code: false` offers a recovery code even if one was saved before: the server hasn't got it.
+- `lost` in an account that has no data yet is no alarm: start over.
 - Writing the audit event is waited for before a key is handed over, made or replaced, and a failure there stops it: write a
   row, and send the message from a queue. Tell the person of `released` and `replaced`.
-- The client runs in the app's own process only: not in an extension or a second process, which are given derived keys. In a
-  web page, `DeviceStore` needs `alone` (`navigator.locks`), or two tabs write over each other's key.
+- The client runs in the app's own process only: not in an extension or a second process, which are given derived keys. A
+  page's tabs take turns by themselves where there is `navigator.locks`; where there isn't, `DeviceStore` has to say `alone`.
 - Don't call it a passkey, don't say nobody can open it: the server and the person's cloud together can, and so can a fresh
   session with that cloud. Where the project can have passkeys with the PRF extension, offer those too.
 - HUAWEI Drive asks the person to sign in with HUAWEI ID and to allow a folder: from a button that says what for, and with

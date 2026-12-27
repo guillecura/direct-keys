@@ -76,6 +76,33 @@ export function step(s: Seen): Step {
   return { do: "locked", why: halves.earlier ? "given-up" : halves.others ? "other-half" : halves.damaged ? "damaged-half" : "no-half" };
 }
 
+/** What a device remembers of the server, by its clock: how many changes there had been at `at`, and the last one's name. */
+export interface LastSeen {
+  change: number;
+  mark: string;
+  at: number;
+  /** Since when the server isn't the one that had that change. */
+  away?: number;
+}
+
+/**
+ * Whether the server goes on from what the device saw: it has that change among those it names, which are the last ones,
+ * or there have been more after it than it names. One that doesn't was put back from a backup, or is another.
+ */
+export const goesOn = (seen: LastSeen | null, s: { change: number; marks: string[] }): boolean =>
+  seen === null || s.marks.includes(seen.mark) || s.change - seen.change >= s.marks.length;
+
+/** A server that isn't the one a device knew is taken for good after a week: until then, that one may come back. */
+export const AWAY_MS = 7 * 86_400_000;
+
+/** What to remember after hearing the server: its last change if it goes on, or was taken for good; and since when it doesn't. */
+export function follow(seen: LastSeen | null, s: { now: number; change: number; marks: string[] }): LastSeen | null {
+  if (seen && !goesOn(seen, s) && s.now - (seen.away ?? s.now) < AWAY_MS) return seen.away === undefined ? { ...seen, away: s.now } : seen;
+  const mark = s.marks.at(-1);
+  if (mark === undefined) return null;
+  return seen?.mark === mark && seen.away === undefined ? seen : { change: s.change, mark, at: s.now };
+}
+
 /** How long another device may take to make the account's first key: its half goes to the cloud before the server has the rest. */
 export const MAKING_MS = 10 * 60_000;
 

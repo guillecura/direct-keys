@@ -99,15 +99,19 @@ sealed interface Opened {
         val checked: Boolean,
         /**
          * What is wrong on the server's side, when something is: `offline`, `unauthorized` (sign in again; the key works
-         * meanwhile), any other reason why it couldn't be asked, or `behind`: it says less than this phone has seen it say,
-         * so a backup was put in its place. With [checked] false, that backup doesn't know this key: `takeBack(key)` makes
-         * it the account's again.
+         * meanwhile), any other reason why it couldn't be asked, or `behind`: it isn't where this phone left it, so a backup
+         * was put in its place, or it is another. With [checked] false, that one doesn't know this key: `takeBack(key)`
+         * makes it the account's again.
          */
         val problem: String?,
         val personal: Personal,
         /** Why [personal] is `FAILED`: its reason is for what the app does, and its message for the app's log. */
         val personalProblem: PersonalStoreException?,
-        /** Whether the account's key has a recovery code: offer one when false. Null when nobody knows. */
+        /**
+         * Whether the person has the account's recovery code, for all this phone knows: offer one when false. The server may
+         * have none, another than the last one this phone heard of, or one it never heard the end of saving. Null when nobody
+         * knows.
+         */
         val code: Boolean?,
         override val older: List<OlderKey>,
         override val check: Deferred<Opened>? = null,
@@ -197,13 +201,15 @@ class Status internal constructor(
     val userId: String,
     /** The server's clock, which `endsAt` is to be read against. */
     val now: Long,
-    /** Counts the changes to the account's keys: lower than a phone has seen, and the server went back in time. */
+    /** How many changes there have been to the account's keys. */
     val change: Long,
+    /** The names of the last 64, the newest at the end: without the last one a phone saw, the server doesn't go on from there. */
+    val marks: List<String>,
     /** The account's key; null when it has none. */
     val key: Key?,
     /** Keys the person gave up, until each one's `endsAt`. */
     val givenUp: List<Key>,
-    /** The copies it had and destroyed, by their ids (the last 64): what is left of these in a cloud opens nothing. */
+    /** Copies it had and destroyed, by their ids: what is left of these in a cloud opens nothing, and can go. */
     val ended: List<String>,
 ) {
     internal val keys: List<Key> get() = listOfNotNull(key) + givenUp
@@ -278,10 +284,11 @@ internal fun statusOf(o: JSONObject): Status = Status(
     userId = o.getString("userId"),
     now = o.getLong("now"),
     change = o.getLong("change"),
+    marks = o.getJSONArray("marks").texts(),
     // Said, and null: an answer that leaves it out is no answer, and is never read as "no key".
     key = if (!o.has("key")) throw JSONException("no key field") else if (o.isNull("key")) null else keyOf(o.getJSONObject("key")),
     givenUp = o.getJSONArray("givenUp").objects().map(::keyOf),
-    ended = o.getJSONArray("ended").let { ids -> List(ids.length()) { ids.getString(it) } },
+    ended = o.getJSONArray("ended").texts(),
 )
 
 private fun keyOf(o: JSONObject) = Status.Key(
@@ -303,6 +310,7 @@ private fun JSONObject.check(): String = getString("check").also { if (fromBase6
 private fun JSONObject.version(): Long = getLong("version").also { if (it < 1) throw JSONException("version isn't one") }
 
 internal fun JSONArray.objects(): List<JSONObject> = List(length()) { getJSONObject(it) }
+internal fun JSONArray.texts(): List<String> = List(length()) { getString(it) }
 
 // isNull, not optString: Android's optString reads a JSON null as "null".
 internal fun JSONObject.stringOrNull(name: String): String? = if (isNull(name)) null else getString(name)

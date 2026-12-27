@@ -18,7 +18,13 @@ export interface Way {
   has: string;
   /** The one it takes for the account's; empty when it doesn't have it. */
   uses: string;
-  call: "open" | "take own" | "take given" | "take stray" | "take new" | "startOver" | "openOlder" | "forget" | "rotate" | "rotate everywhere now" | "code";
+  /** The account's key has a recovery code. */
+  code: boolean;
+  /** What this phone remembers of the server: nothing, its last change, the first, or one of another's, as of now, for a day or for more than a week. */
+  seen: "" | "last" | "first" | "another's" | "another's for a day" | "another's for a week";
+  /** What it remembers of that code: nothing, that it is the last, one from before it or after it, there or elsewhere, or that it sent it and was never answered. */
+  paper: "" | "it" | "before" | "before elsewhere" | "after elsewhere" | "never answered";
+  call: "open" | "take own" | "take given" | "take stray" | "take new" | "startOver" | "openOlder" | "forget" | "rotate" | "rotate now" | "rotate everywhere now" | "code";
   /** With `open`: the app's own key, and whether a first one may be made. */
   brings: string;
   create: boolean;
@@ -32,7 +38,7 @@ function* every(): Generator<Way> {
     for (const cloud of ["none", "empty", "own", "given", "own given", "foreign", "damaged", "refused"] as const) {
       for (const has of ["", "own", "given", "stray", "own stray", "given stray", "own given", "own given stray"]) {
         for (const uses of ["", ...has.split(" ").filter(Boolean)]) {
-          const at = { account, cloud, has, uses };
+          const at = { account, cloud, has, uses, code: false, seen: "", paper: "" } as const;
           for (const brings of ["", "own", "given", "stray", "new"]) {
             // Only an account with no key has one to make, and only a half asks for a recent sign-in.
             for (const create of account ? [true] : [true, false]) {
@@ -40,6 +46,18 @@ function* every(): Generator<Way> {
             }
           }
           for (const call of calls) yield { ...at, call, brings: "", create: false, fresh: true };
+        }
+      }
+    }
+  }
+  // And what a phone that has the account's key remembers of the server and of the paper, right or wrong.
+  for (const [has, uses] of [["own", "own"], ["own stray", "stray"]] as const) {
+    for (const cloud of ["none", "own"] as const) {
+      for (const seen of ["", "last", "first", "another's", "another's for a day", "another's for a week"] as const) {
+        for (const code of [false, true]) {
+          for (const paper of code ? ["", "it", "before", "before elsewhere", "after elsewhere", "never answered"] as const : ["", "after elsewhere"] as const) {
+            for (const call of ["open", "forget", "rotate now", "code"] as const) yield { account: 1, cloud, has, uses, code, seen, paper, call, brings: "", create: false, fresh: true };
+          }
         }
       }
     }
@@ -53,6 +71,24 @@ const possible = (w: Way): boolean => {
 };
 export const ways: Way[] = [...every()].filter(possible);
 
+/** What this phone has written down, as src/client.ts does. */
+function remembered(way: Way, s: Status, keys: { id: string; root: string }[], id: Record<string, string>) {
+  const last = { change: s.change, mark: s.marks.at(-1), at: s.now };
+  const other = { ...last, mark: newId() };
+  const seen = {
+    "": null, last, first: { change: 1, mark: s.marks[0], at: (s.key?.since ?? 0) - 1 },
+    "another's": other, "another's for a day": { ...other, away: s.now - DAY }, "another's for a week": { ...other, away: s.now - 8 * DAY },
+  }[way.seen];
+  const made = s.key?.code ?? { id: newId(), createdAt: s.now };
+  // The one from before there has a later date: the server's clock was ahead then, and its names say what the date doesn't.
+  const paper = {
+    "": {}, it: { code: { id: made.id, at: made.createdAt, mark: last.mark } }, before: { code: { id: newId(), at: made.createdAt + 1, mark: s.marks[0] } },
+    "before elsewhere": { code: { id: newId(), at: made.createdAt - 1, mark: newId() } }, "after elsewhere": { code: { id: newId(), at: made.createdAt + 1, mark: newId() } },
+    "never answered": { asked: [made.id] },
+  }[way.paper];
+  return { v: 1, current: id[way.uses] ?? null, keys: keys.map((k) => (k.id === id.own ? { ...k, ...paper } : k)), making: null, seen };
+}
+
 /** The account as another phone made it, and this one as the way says. */
 export async function phoneIn(way: Way) {
   const w = world();
@@ -63,8 +99,9 @@ export async function phoneIn(way: Way) {
   if (way.account > 1) [key.given, key.own] = [key.own!, await made(other.keys.startOver())];
   const id: Record<string, string> = {};
   for (const [name, bytes] of Object.entries(key)) id[name] = await keyId(new Uint8Array(bytes), ANA);
-  const has = way.has.split(" ").filter(Boolean);
-  const local = memoryDevice(has.length ? JSON.stringify({ v: 1, current: id[way.uses] ?? null, keys: has.map((n) => ({ id: id[n], root: b64url(new Uint8Array(key[n]!)) })), making: null, seen: null }) : null);
+  w.clock.now += MINUTE;
+  const paper = way.code ? await other.keys.newCode() : null;
+  await paper?.save();
   const cloud = memoryPersonal();
   const halves = [...(other.personal as typeof cloud).entries];
   for (const [name, text] of halves) if (way.cloud.split(" ").some((n) => id[n] && text.includes(id[n]!))) cloud.entries.set(name, text);
@@ -74,6 +111,8 @@ export async function phoneIn(way: Way) {
     cloud.entries.set(`${account}/${half}`, way.cloud === "damaged" ? text.slice(0, -9) : text);
   }
   w.clock.now += 11 * MINUTE;
+  const has = way.has.split(" ").filter(Boolean);
+  const local = memoryDevice(has.length ? JSON.stringify(remembered(way, await w.server.status(ANA), has.map((n) => ({ id: id[n]!, root: b64url(new Uint8Array(key[n]!)) })), id)) : null);
   const personal: PersonalStore | null = way.cloud === "none" ? null : way.cloud === "refused" ? { ...cloud, list: () => Promise.reject(new Error("no")) } : cloud;
   const phone = w.device({ personal, store: local, signedInAt: way.fresh ? w.clock.now : w.clock.now - DAY });
   const { keys } = phone;
@@ -85,14 +124,14 @@ export async function phoneIn(way: Way) {
       if (way.call === "openOlder") return await keys.openOlder();
       if (way.call === "forget") return await keys.forget();
       if (way.call === "code") await (await keys.newCode()).save();
-      else await keys.rotate(way.call === "rotate" ? {} : { everywhere: true, now: true, withoutCode: true });
+      else await keys.rotate({ rotate: {}, "rotate now": { now: true } }[way.call as string] ?? { everywhere: true, now: true, withoutCode: true });
       return "done";
     } catch (e) {
       if (e instanceof KeysError) return e.reason;
       throw e;
     }
   };
-  return { w, phone, id, local, cloud, run };
+  return { w, phone, id, local, cloud, paper: paper?.code ?? null, run };
 }
 
 /** An answer as one line, with the keys by their names, to be the same in the three languages. */
@@ -111,9 +150,16 @@ export function said(r: Opened | Forgotten | string, id: Record<string, string>)
   return [r.state, ...what, "|", older(r.older)].join(" ").trim();
 }
 
-/** What there is after a call: the keys this phone has and the one it uses, the account's and those given up. */
-export function left(local: { current: string | null; keys: { id: string }[] } | null, s: Status, id: Record<string, string>): string {
+/** What there is after a call: the keys this phone has, the one it uses and what it remembers; the account's, and those given up. */
+export function left(local: { current: string | null; keys: { id: string; code?: { id: string }; asked?: string[] }[]; seen: { mark: string; away?: number } | null } | null, s: Status, id: Record<string, string>): string {
   const name = (of: string) => Object.keys(id).find((n) => id[n] === of) ?? "another";
   const names = (ids: string[]) => ids.map(name).sort().join(" ") || "none";
-  return `phone: ${names(local?.keys.map((k) => k.id) ?? [])}, uses ${local?.current ? name(local.current) : "none"}; account: ${s.key ? name(s.key.keyId) : "none"}, given up ${names(s.givenUp.map((k) => k.keyId))}`;
+  const [seen, own] = [local?.seen, local?.keys.find((k) => k.id === s.key?.keyId)];
+  const server = !seen ? "nothing" : seen.mark === s.marks.at(-1) ? "its last change" : s.marks.includes(seen.mark) ? "a change of its" : "another server";
+  const paper = !own?.code ? "none" : own.code.id === s.key?.code?.id ? "it" : "another";
+  return [
+    `phone: ${names(local?.keys.map((k) => k.id) ?? [])}, uses ${local?.current ? name(local.current) : "none"}`,
+    `remembers ${server}${seen?.away === undefined ? "" : " and this one since"}, code ${paper}, unanswered ${own?.asked?.length ?? 0}`,
+    `account: ${s.key ? name(s.key.keyId) : "none"}, given up ${names(s.givenUp.map((k) => k.keyId))}`,
+  ].join("; ");
 }

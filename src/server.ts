@@ -11,7 +11,7 @@
  */
 
 import { fromB64url } from "./bytes.ts";
-import { checkOf, isId, isSealed, isUserId, isVersion, KEY_BYTES, keyIdOf, PROOF_BYTES } from "./format.ts";
+import { checkOf, isId, isSealed, isUserId, isVersion, KEY_BYTES, keyIdOf, newId, PROOF_BYTES } from "./format.ts";
 import {
   changeCode, changeCopies, currentKey, deleted, emptyRecord, handedOver, isSpent, markUsed, matching, setKey, swept,
   type Asked, type Change, type KeyRecord, type NewCode, type NewCopy, type Refusal, type StoredKey, type Terms,
@@ -69,11 +69,11 @@ export interface Limit {
 }
 
 export interface Limits {
-  /** Releases that gave something (10 an hour). */
+  /** Times a copy, or a code's, is handed over (10 an hour), for each by itself. */
   releases: Limit;
-  /** Proofs that match nothing (20 an hour). They never use up the others. */
+  /** Proofs that match nothing (20 an hour), for each session by itself. */
   misses: Limit;
-  /** Copies, codes and keys written (60 an hour), counted for each key by itself: nobody uses up another's. */
+  /** Copies, codes and keys written (60 an hour), for each key by itself. For a first key or a start over, which prove none, for each session. */
   changes: Limit;
 }
 
@@ -103,7 +103,10 @@ export interface KeyServerOptions {
   graceMs?: number;
   /** Copies in use at once, one for each cloud of the person's (10). One more makes the one used longest ago wait to go. */
   maxCopies?: number;
-  /** Per person. */
+  /**
+   * What is proven is counted by what proves it, and what proves nothing by the session: whoever gets hold of another
+   * session uses up nothing of what the person may do.
+   */
   limits?: Partial<Limits>;
   /** Told of failures worth a look: the store, `authorize` or `audit` throwing. */
   observe?: (event: { route: string; reason: string; detail?: string }) => void;
@@ -176,13 +179,15 @@ export interface Status {
   userId: string;
   /** The server's clock, which `endsAt` is to be read against. */
   now: number;
-  /** Counts the changes to the account's keys: lower than a device has seen, and the server went back in time. */
+  /** How many changes there have been to the account's keys. */
   change: number;
+  /** The names of the last 64, the newest at the end: without the last one a device saw, the server doesn't go on from there. */
+  marks: string[];
   /** The account's key; null when it has none. */
   key: KeyStatus | null;
   /** Keys the person gave up, until each one's `endsAt`. */
   givenUp: KeyStatus[];
-  /** The copies it had and destroyed, by their ids (the last 64): what is left of these in a cloud opens nothing. */
+  /** Copies it had and destroyed, by their ids: what is left of these in a cloud opens nothing, and can go. */
   ended: string[];
 }
 
@@ -198,7 +203,10 @@ const describeKey = (k: StoredKey): KeyStatus => ({
 
 function describe(userId: string, r: KeyRecord, now: number): Status {
   const key = currentKey(r);
-  return { userId, now, change: r.change, key: key && describeKey(key), givenUp: r.keys.filter((k) => k !== key).map(describeKey), ended: r.ended };
+  return {
+    userId, now, change: r.change, marks: r.marks, key: key && describeKey(key), givenUp: r.keys.filter((k) => k !== key).map(describeKey),
+    ended: r.ended.filter((c) => c.at <= now).map((c) => c.id),
+  };
 }
 
 const MAX_BODY = 16 * 1024;
@@ -278,7 +286,7 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
   const graceMs = Math.min(o.graceMs ?? 30 * 86_400_000, CENTURY);
   if (!(graceMs >= 0)) throw new TypeError(`direct-keys: graceMs is milliseconds: ${o.graceMs}`);
   const limits: Limits = { ...DEFAULT_LIMITS, ...o.limits };
-  const terms = (now: number): Terms => ({ now, graceMs, maxCopies: Math.max(1, o.maxCopies ?? 10) });
+  const terms = (now: number): Terms => ({ now, mark: newId(), graceMs, maxCopies: Math.max(1, o.maxCopies ?? 10) });
 
   const cors = (req: Request): Record<string, string> => {
     const origin = req.headers.get("origin");
@@ -349,7 +357,7 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
    */
   const asSeen = (found: { record: KeyRecord } | null, who: { signedInAt: number }, now: number): KeyRecord => {
     const r = swept(found?.record ?? emptyRecord(), now);
-    return r.deletedAt !== null && who.signedInAt > r.deletedAt ? emptyRecord(r.change) : r;
+    return r.deletedAt !== null && who.signedInAt > r.deletedAt ? { ...r, deletedAt: null } : r;
   };
 
   /**
@@ -389,6 +397,8 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
     const who = await session(req, route);
     if (typeof who === "string") return fail(who);
     const { userId } = who;
+    /** What proves nothing is counted for this session alone. */
+    const thisSession = `${userId}@${who.signedInAt}`;
 
     if (route === "GET /") {
       const record = asSeen(await o.store.read(userId), who, now);
@@ -410,7 +420,7 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
 
     /** Not given, and counted: the app is told until the limit, once when it is reached, and no more after. */
     const refused = async (reason: "reauth_needed" | "no_match" | "wrong_proof") => {
-      const late = await over(userId, "misses", now);
+      const late = await over(thisSession, "misses", now);
       if (!late || late.first) await tell(route, { type: "refused", userId, at: now, reason: late ? "rate_limited" : reason }, req);
       return late;
     };
@@ -426,21 +436,24 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
       if (!copies || !codes || copies.length + codes.length === 0 || copies.length + codes.length > MAX_ASKED) return fail("bad_request");
       // Before the record is looked at: an old session is told the same whether or not there is a key.
       if (!fresh(who.signedInAt, now)) return reauth();
-      let counted = false;
+      // Each of them is counted by itself, and once: asking for one over and over uses up no other.
+      const counted = new Map<string, { seconds: number; first: boolean } | null>();
       for (let i = 0; i < TRIES; i += 1) {
         const found = await o.store.read(userId);
         const record = asSeen(found, who, now);
-        const got = matching(record, { copies, codes });
+        const there = matching(record, { copies, codes });
+        for (const c of [...there.copies, ...there.codes]) {
+          if (!c || counted.has(c.id)) continue;
+          const late = await over(`${userId}:${c.id}`, "releases", now);
+          if (late?.first) await tell(route, { type: "refused", userId, at: now, reason: "rate_limited" }, req);
+          counted.set(c.id, late);
+        }
+        const got = matching(record, { copies, codes }, new Set([...counted].filter(([, late]) => late).map(([id]) => id)));
+        if (there.keyId && !got.keyId) return wait([...counted.values()].find((late) => late)!);
         if (!found || !got.keyId) {
           const late = await refused("no_match");
           if (late) return wait(late);
         } else {
-          const late = counted ? null : await over(userId, "releases", now);
-          if (late) {
-            if (late.first) await tell(route, { type: "refused", userId, at: now, reason: "rate_limited" }, req);
-            return wait(late);
-          }
-          counted = true;
           // Written down first, twice: when each copy was handed over, and the app's own log.
           if (!(await o.store.write(userId, handedOver(record, got, now), found.rev))) continue;
           const ways = [...got.copies.flatMap((c) => (c ? [c.place] : [])), ...got.codes.flatMap((c) => (c ? ["code"] : []))];
@@ -457,7 +470,7 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
     if (route === "POST /used") {
       const asked = await readAsked([b]);
       if (!asked) return fail("bad_request");
-      const late = await over(`${userId}:used`, "changes", now);
+      const late = await over(`${thisSession}:used`, "changes", now);
       if (late) return wait(late);
       const r = await edit(who, now, (record) => markUsed(record, asked[0]!, now));
       return r.ok ? json(req, 200, {}) : fail(r.reason);
@@ -471,7 +484,7 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
     const known = seen.keys.some((k) => k.keyId === keyId);
     /** Counted for that key alone, so nobody without it uses up what whoever holds it may do. */
     const late = async () => {
-      const hit = await over(`${userId}:${known ? keyId : "new"}`, "changes", now);
+      const hit = await over(known ? `${userId}:${keyId}` : thisSession, "changes", now);
       if (hit?.first) await tell(route, { type: "refused", userId, at: now, ...(known ? { keyId } : {}), reason: "rate_limited" }, req);
       return hit;
     };
@@ -525,7 +538,7 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
     if (!code) return fail("bad_request");
     const hit = await late();
     if (hit) return wait(hit);
-    const r = await edit(who, now, (record) => changeCode(record, { keyId, version, code }, { now }), () => tell(route, { type: "code_changed", userId, at: now, keyId }, req));
+    const r = await edit(who, now, (record) => changeCode(record, { keyId, version, code }, terms(now)), () => tell(route, { type: "code_changed", userId, at: now, keyId }, req));
     return r.ok ? json(req, 200, { status: describe(userId, r.record, now) }) : fail(r.reason);
   }
 
@@ -553,7 +566,7 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
       const now = clock();
       for (let i = 0; i < TRIES; i += 1) {
         const found = await o.store.read(userId);
-        if (!(await o.store.write(userId, deleted(found?.record ?? emptyRecord(), now), found?.rev ?? null))) continue;
+        if (!(await o.store.write(userId, deleted(found?.record ?? emptyRecord(), { now, mark: newId() }), found?.rev ?? null))) continue;
         const had = !!found && found.record.keys.length > 0;
         if (had) await tell("deleteUser", { type: "deleted", userId, at: now }, null);
         return had;

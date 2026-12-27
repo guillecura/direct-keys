@@ -110,7 +110,7 @@ class DirectKeys internal constructor(
         val with = if (brought == null) local else local.with(brought.id, brought.root)
         return Opened.Open(
             mine, Opened.How.HERE, checked = false, problem = null, personal = if (cloud == null) Opened.Personal.NONE else Opened.Personal.UNKNOWN, personalProblem = null,
-            code = local.seen?.let { it.code != null }, older = olderOf(with, null, null), check = check,
+            code = local.codeHeard, older = olderOf(with, null, null), check = check,
         )
     }
 
@@ -131,16 +131,19 @@ class DirectKeys internal constructor(
     suspend fun save(draft: RecoveryDraft): Unit = alone<Unit> {
         var attempt = 1
         while (true) {
-            val (_, _, key, root) = withRoot()
+            val (local, _, key, root) = withRoot()
             val at = place(key.keyId, Format.newId(), key.version + 1)
             val code = JSONObject()
                 .put("id", at.id)
                 .put("proof", Format.codeProof(draft.symbols, userId, key.keyId, at.id).base64Url())
                 .put("sealed", Format.sealWithCode(root, draft.symbols, at))
             val body = JSONObject().put("proof", proof(root)).put("version", at.version).put("code", code)
+            // Written down first: if no answer comes, the app says it couldn't, and nobody knows what the person keeps.
+            save(local.on(key.keyId) { it.copy(asked = (it.asked + at.id).takeLast(8)) })
             try {
                 val status = post("/code", body) { answer -> checked(statusOf(answer.getJSONObject("status"))) }
-                save(load().copy(seen = Seen.of(status)))
+                val after = load().onPaper(key.keyId, at.id, status.key?.code?.createdAt ?: status.now, status)
+                save(after.copy(seen = Rules.follow(after.seen, status.now, status.change, status.marks)))
                 break
             } catch (e: DirectKeysException) {
                 if (e.reason != "conflict" || attempt == TRIES) throw e
@@ -157,8 +160,8 @@ class DirectKeys internal constructor(
      * (`no_code`), unless [withoutCode] says that it is known.
      */
     suspend fun rotate(everywhere: Boolean = false, now: Boolean = false, withoutCode: Boolean = false): Unit = alone<Unit> {
-        val (local, status) = withRoot()
-        if (now && !withoutCode && !local.hasCode(status)) {
+        val (local, status, key) = withRoot()
+        if (now && !withoutCode && !local.hasCode(key, status)) {
             throw DirectKeysException("no_code", message = "the old half goes now and the new one may not have reached the cloud: save a recovery code first, or say withoutCode")
         }
         val found = halves(status)
@@ -170,7 +173,7 @@ class DirectKeys internal constructor(
         } catch (e: CloudFailed) {
             throw DirectKeysException("personal_failed", message = "the half couldn't be put in the person's cloud", cause = e.why)
         }
-        save(after.local.copy(seen = Seen.of(after.status)))
+        told(after.local, after.status)
         clear(found, after.status)
     }
 
@@ -183,7 +186,7 @@ class DirectKeys internal constructor(
         // If another phone changes the key meanwhile, what it left is opened like any other: never given up in its turn.
         return opening(inHand = false, again = asIs, work = { local, status ->
             val made = makeKey(local, status, root, brought = false, replaces = status.key?.keyId)
-            ready(save(made.local.copy(seen = Seen.of(made.status))), made.status, Opened.How.CREATED)
+            ready(made.local, made.status, Opened.How.CREATED)
         })
     }
 
@@ -203,10 +206,10 @@ class DirectKeys internal constructor(
                 // It comes back as it was, with its copies and its code.
                 val body = JSONObject().put("proof", proof(root)).put("copy", JSONObject.NULL).put("replaces", current.keyId)
                 val after = post("/key", body) { checked(statusOf(it.getJSONObject("status"))) }
-                ready(save(local.using(id, root).copy(seen = Seen.of(after))), after, was)
+                ready(save(local.using(id, root)), after, was)
             } else {
                 val made = makeKey(local, status, root, brought = true, replaces = current?.keyId)
-                ready(save(made.local.copy(seen = Seen.of(made.status))), made.status, was)
+                ready(made.local, made.status, was)
             }
         })
     }
@@ -230,8 +233,9 @@ class DirectKeys internal constructor(
 
     /**
      * Takes the key off this phone (a sign-out), unless it would be the last to have one: only the account's key, with a
-     * copy in use whose half is in this cloud or with its recovery code, can be had again. **Look at the answer**: it may
-     * have done nothing. [evenIfLast] does it all the same.
+     * copy in use whose half is in this cloud or with its recovery code, can be had again, and not by one made while the
+     * server isn't the one this phone knew (`behind`). **Look at the answer**: it may have done nothing. [evenIfLast] does it
+     * all the same.
      */
     suspend fun forget(evenIfLast: Boolean = false): Forgotten = alone {
         val last = if (evenIfLast) null else lost()
@@ -249,28 +253,39 @@ class DirectKeys internal constructor(
             return emptyList()
         }
         val found = halves(status)
-        // A way back that ends is no way back: neither a copy that waits to go, nor a key that was given up.
+        // A way back that ends is no way back: neither a copy that waits to go, nor a key that was given up. Nor is one made on a
+        // server that isn't the one this phone knew: it goes with it if that one comes back.
         val key = status.key
-        val again = key != null && (local.hasCode(status) || key.copies.any { copy -> copy.endsAt == null && found.fitting.any { it.id == copy.id } })
+        val stays = { madeAt: Long -> !local.behind(status) || (madeAt <= local.seen!!.at && madeAt < (local.seen.away ?: status.now)) }
+        val again = key != null && (
+            (local.hasCode(key, status) && stays(key.code!!.createdAt)) ||
+                key.copies.any { copy -> copy.endsAt == null && stays(copy.createdAt) && found.fitting.any { it.id == copy.id } }
+            )
         val lost = local.keys.filter { !it.unused && !(again && it.id == key?.keyId) }.map { it.id }
         return if (lost.isEmpty()) null else if (found.seen == Rules.Halves.Unreadable && lost == listOf(key?.keyId)) emptyList() else lost
     }
 
     /**
-     * After the account was deleted on the server: takes the key off this phone, and every half under this account's name
-     * out of this cloud (another server's too, if it has the same people and wasn't given a namespace of its own). Throws
-     * `not_deleted`, with nothing done, while the server still has a key of the account's. A session that ended is what a
-     * deletion leaves, so with one it goes ahead without asking: at a sign-out it is [forget], never this.
+     * After the account was deleted: takes the key off this phone, and every half under this account's name out of this cloud
+     * (another server's too, if it has the same people and wasn't given a namespace of its own). At a sign-out it is
+     * [forget], never this.
+     *
+     * [confirmed]: your server has answered that the account is deleted. Say true only then: a session that ended is also
+     * what is left when a deletion didn't go through. When false, the only word that will do is this server's own, `gone`; a
+     * session that ended is thrown (`unauthorized`). Either way it throws `not_deleted`, with nothing done, while the server
+     * has a key of the account's.
      */
-    suspend fun erase(): Unit = alone<Unit> {
+    suspend fun erase(confirmed: Boolean): Unit = alone<Unit> {
         val status = try {
             look()
         } catch (e: DirectKeysException) {
-            // The account is gone, or its session is: what a deletion leaves. Anything else isn't an answer, and waits.
-            if (e.reason != "gone" && e.reason != "unauthorized") throw e
+            // `gone` is this server's own word. A session that ended isn't: a deletion that failed leaves one too.
+            if (e.reason != "gone" && !(e.reason == "unauthorized" && confirmed)) throw e
             null
         }
-        if (status?.key != null) throw DirectKeysException("not_deleted", message = "the server still has the account's key: delete the account first")
+        if (status != null && (status.key != null || !confirmed)) {
+            throw DirectKeysException("not_deleted", message = if (status.key != null) "the server still has the account's key: delete the account first" else "the server doesn't say that the account was deleted")
+        }
         save(Local())
         if (cloud == null) return@alone
         try {
@@ -329,12 +344,11 @@ class DirectKeys internal constructor(
     private fun proof(root: ByteArray): String = Format.rootProof(root, userId).base64Url()
     private fun proof(half: Format.Half): String = Format.halfProof(half.personal, userId, half.keyId, half.id).base64Url()
 
-    /**
-     * What the server says, remembered when there is news. One that went back isn't, until this phone changes something there
-     * on purpose.
-     */
-    private fun told(local: Local, status: Status): Local =
-        if (local.behind(status) || local.seen?.change == status.change || local.keys.isEmpty()) local else save(local.copy(seen = Seen.of(status)))
+    /** What the server says, remembered when there is news. */
+    private fun told(local: Local, status: Status): Local {
+        val next = local.hearing(status)
+        return if (local.keys.isEmpty() || next == local) local else save(next)
+    }
 
     // MARK: The person's cloud
 
@@ -620,13 +634,13 @@ class DirectKeys internal constructor(
         val there = status?.givenUp.orEmpty().filter { it.keyId != local.current }
         val here = local.keys.filter { key -> key.id != local.current && !key.unused && there.none { it.keyId == key.id } }.reversed()
         return there.map { key ->
-            OlderKey(key.keyId, local.key(key.keyId), until = key.endsAt, half = found?.fitting?.any { it.keyId == key.keyId } == true, code = key.code != null)
+            OlderKey(key.keyId, local.key(key.keyId), until = key.endsAt, half = found?.fitting?.any { it.keyId == key.keyId } == true, code = status != null && local.hasCode(key, status))
         } + here.map { OlderKey(it.id, local.key(it.id), until = null, half = false, code = false) }
     }
 
     private fun locked(before: Local, status: Status, found: Found, why: LockedReason): Opened {
         val local = told(before, status)
-        return Opened.Locked(why, if (local.behind(status)) BEHIND else null, found.problem, code = status.keys.any { it.code != null }, older = olderOf(local, status, found))
+        return Opened.Locked(why, if (local.behind(status)) BEHIND else null, found.problem, code = status.keys.any { local.hasCode(it, status) }, older = olderOf(local, status, found))
     }
 
     /** Says that the halves of the copies in use are here and good, once a day: or they would look like copies nobody uses. */
@@ -681,7 +695,7 @@ class DirectKeys internal constructor(
         val held = local.held ?: throw DirectKeysException("no_key")
         return Opened.Open(
             held, how, checked = now != null, problem = problem ?: if (known != null && local.behind(known)) BEHIND else null, personal = personal, personalProblem = why,
-            code = if (known != null) local.hasCode(known) else local.seen?.let { it.code != null }, older = olderOf(local, known, found),
+            code = known?.key?.let { local.hasCode(it, known) } ?: local.codeHeard, older = olderOf(local, known, found),
         )
     }
 
@@ -720,6 +734,7 @@ class DirectKeys internal constructor(
         val key = status.key
         val using = local.held
         if (using != null && local.forgotten(status)) {
+            local = told(local, status)
             if (adopt != null && local.root(adopt.id) == null) local = save(local.with(adopt.id, adopt.root))
             return Opened.Open(
                 using, Opened.How.HERE, checked = false, problem = BEHIND, personal = if (cloud == null) Opened.Personal.NONE else Opened.Personal.UNKNOWN, personalProblem = null,
@@ -774,18 +789,18 @@ class DirectKeys internal constructor(
 
     private suspend fun restore(symbols: String, before: Local, status: Status): Opened {
         var local = before
-        val keys = status.keys.mapNotNull { key -> key.code?.let { key to place(key.keyId, it.id, it.version) } }.take(MAX_ASKED)
+        val keys = status.keys.mapNotNull { key -> key.code?.let { Triple(key, place(key.keyId, it.id, it.version), it.createdAt) } }.take(MAX_ASKED)
         if (keys.isEmpty()) throw DirectKeysException("no_code", message = "the account has no recovery code")
         val codes = JSONArray(keys.map { (key, at) -> JSONObject().put("id", at.id).put("proof", Format.codeProof(symbols, userId, key.keyId, at.id).base64Url()) })
         val sealed = post("/release", JSONObject().put("copies", JSONArray()).put("codes", codes)) { answer ->
             answer.getJSONArray("codes").objects().associate { it.getString("id") to it.stringOrNull("sealed") }
         }
         val opened = mutableListOf<String>()
-        for ((key, at) in keys) {
+        for ((key, at, made) in keys) {
             val root = sealed[at.id]?.let { Format.openWithCode(it, symbols, at) } ?: continue
             if (Format.keyId(root, userId) != key.keyId) continue
             opened += key.keyId
-            local = local.with(key.keyId, root)
+            local = local.with(key.keyId, root).onPaper(key.keyId, at.id, made, status)
         }
         if (opened.isEmpty()) throw DirectKeysException("code_wrong", message = "no key of the account opens with this code")
         val own = status.key?.keyId?.takeIf { it in opened }
@@ -878,7 +893,7 @@ class DirectKeys internal constructor(
 
         private const val DAY_MS = 86_400_000L
 
-        /** The server says less than this phone has seen it say. */
+        /** The server isn't where this phone left it. */
         private const val BEHIND = "behind"
 
         /** Answers after which what was sent is not there, and won't be: the server looked, and said no. */

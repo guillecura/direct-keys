@@ -132,15 +132,17 @@ public struct OpenKey: Sendable {
     /// The server says that this is the account's key. False when it wasn't asked yet (`check`) or couldn't be (`problem`).
     public let checked: Bool
     /// What is wrong on the server's side, when something is: `offline`, `unauthorized` (sign in again; the key works
-    /// meanwhile), any other reason why it couldn't be asked, or `behind`: it says less than this device has seen it say,
-    /// so a backup was put in its place. With `checked` false, that backup doesn't know this key: `takeBack(key)` makes it
-    /// the account's again.
+    /// meanwhile), any other reason why it couldn't be asked, or `behind`: it isn't where this device left it, so a backup
+    /// was put in its place, or it is another. With `checked` false, that one doesn't know this key: `takeBack(key)` makes
+    /// it the account's again.
     public let problem: String?
     public let personal: Personal
     /// Why `personal` is `failed`: what the cloud threw (a `KeychainFailure`), `PersonalStoreProblem.timeout` when it
     /// didn't answer, `.pending` when it took the half and doesn't show it yet, or a `DirectKeysError` of the server's.
     public let personalProblem: (any Error)?
-    /// Whether the account's key has a recovery code: offer one when false. Nil when nobody knows.
+    /// Whether the person has the account's recovery code, for all this device knows: offer one when false. The server may
+    /// have none, another than the last one this device heard of, or one it never heard the end of saving. Nil when nobody
+    /// knows.
     public let code: Bool?
     public let older: [OlderKey]
     /// See `Opened.check`.
@@ -203,24 +205,28 @@ public struct Status: Decodable, Hashable, Sendable {
     public let userId: String
     /// The server's clock, which `endsAt` is to be read against.
     public let now: Int
-    /// Counts the changes to the account's keys: lower than a device has seen, and the server went back in time.
+    /// How many changes there have been to the account's keys.
     public let change: Int
+    /// The names of the last 64, the newest at the end: without the last one a device saw, the server doesn't go on from
+    /// there.
+    public let marks: [String]
     /// The account's key; nil when it has none.
     public let key: Key?
     /// Keys the person gave up, until each one's `endsAt`.
     public let givenUp: [Key]
-    /// The copies it had and destroyed, by their ids (the last 64): what is left of these in a cloud opens nothing.
+    /// Copies it had and destroyed, by their ids: what is left of these in a cloud opens nothing, and can go.
     public let ended: [String]
 
     var keys: [Key] { (key.map { [$0] } ?? []) + givenUp }
 
-    enum CodingKeys: String, CodingKey { case userId, now, change, key, givenUp, ended }
+    enum CodingKeys: String, CodingKey { case userId, now, change, marks, key, givenUp, ended }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         userId = try c.decode(String.self, forKey: .userId)
         now = try c.decode(Int.self, forKey: .now)
         change = try c.decode(Int.self, forKey: .change)
+        marks = try c.decode([String].self, forKey: .marks)
         // Said, and null: an answer that leaves it out is no answer, and is never read as "no key".
         guard c.contains(.key) else { throw DecodingError.keyNotFound(CodingKeys.key, .init(codingPath: c.codingPath, debugDescription: "no key field")) }
         key = try c.decodeIfPresent(Key.self, forKey: .key)

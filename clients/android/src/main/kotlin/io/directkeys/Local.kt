@@ -6,11 +6,20 @@ import org.json.JSONObject
 
 // Each says its id and nothing else in a log: what they carry is a key, or half of one.
 
-/**
- * A key on this phone: its id, and its 32 bytes in base64url. [unused]: made for a request the server never answered. It
- * sealed nothing, and is kept in case that got there.
- */
-internal data class HeldKey(val id: String, val root: String, val unused: Boolean = false) {
+/** A recovery code: when it was made (the server's clock), and the name of the server's last change when it was heard of. */
+internal data class Paper(val id: String, val at: Long, val mark: String)
+
+/** A key on this phone: its id, and its 32 bytes in base64url. */
+internal data class HeldKey(
+    val id: String,
+    val root: String,
+    /** The newest recovery code of it that this phone has heard of. */
+    val code: Paper? = null,
+    /** Codes this phone sent, and never heard whether they were taken: nobody knows if they are on the person's paper. */
+    val asked: List<String> = emptyList(),
+    /** Made for a request the server never answered. It sealed nothing, and is kept in case that got there. */
+    val unused: Boolean = false,
+) {
     override fun toString(): String = "HeldKey(id=$id)"
 }
 
@@ -49,20 +58,14 @@ internal sealed interface Making {
     data class Copy(val keyId: String, val made: MadeCopy) : Making
 }
 
-/** What the server had said by [at], its clock, the last time there was news: one that says less has gone back in time. */
-internal data class Seen(val change: Long, val at: Long, val code: String?) {
-    companion object {
-        fun of(status: Status) = Seen(status.change, status.now, status.key?.code?.id)
-    }
-}
-
 /** What this phone keeps, as one text in its [DeviceStore]. */
 internal data class Local(
     /** The account's key as this phone last knew it; null when the account moved to one it can't open. */
     val current: String? = null,
     val keys: List<HeldKey> = emptyList(),
     val making: Making? = null,
-    val seen: Seen? = null,
+    /** The last this phone saw of the server it knows. */
+    val seen: Rules.LastSeen? = null,
 ) {
     val held: RootKey? get() = current?.let { key(it) }
 
@@ -71,53 +74,90 @@ internal data class Local(
 
     /** The key added to what this phone has; [unused] until it is known to be somebody's. */
     fun with(id: String, root: ByteArray, unused: Boolean = false): Local = when {
-        keys.none { it.id == id } -> copy(keys = keys + HeldKey(id, root.base64Url(), unused))
+        keys.none { it.id == id } -> copy(keys = keys + HeldKey(id, root.base64Url(), unused = unused))
         unused -> this
-        else -> copy(keys = keys.map { if (it.id == id) it.copy(unused = false) else it })
+        else -> on(id) { it.copy(unused = false) }
     }
+
+    /** The same, with that key changed. */
+    fun on(id: String, change: (HeldKey) -> HeldKey): Local = copy(keys = keys.map { if (it.id == id) change(it) else it })
 
     /** The same, and it is the account's. */
     fun using(id: String, root: ByteArray): Local = with(id, root).copy(current = id)
 
-    /** The server says less than this phone has seen it say: a backup took its place. */
-    fun behind(status: Status): Boolean = seen != null && status.change < seen.change
+    /** The server doesn't go on from what this phone saw: a backup took its place, or another server. */
+    fun behind(status: Status): Boolean = !Rules.goesOn(seen, status.change, status.marks)
 
     /**
-     * The key in use here is nowhere on the server, which went back and has had the one it shows since before: it was given
-     * this one, and lost it. So the account's key is still this one, and nothing is done with a server that doesn't know.
+     * The key in use here is nowhere on the server, which has had the one it shows since before this phone last looked: it
+     * was given this one, and lost it. So the account's key is still this one, and nothing is done with a server that
+     * doesn't know.
      */
     fun forgotten(status: Status): Boolean =
-        seen != null && behind(status) && held != null && status.key != null && status.key.since <= seen.at && status.keys.none { it.keyId == current }
+        seen != null && held != null && status.key != null && status.key.since <= seen.at && status.keys.none { it.keyId == current }
 
-    /** Whether the account's key has a recovery code, and it is the last one: a server that went back may show one that was replaced. */
-    fun hasCode(status: Status): Boolean {
-        val code = status.key?.code ?: return false
-        return seen == null || !behind(status) || code.id == seen.code || code.createdAt > seen.at
+    /**
+     * Whether the recovery code the server has of that key is one the person has on paper: the last this phone has heard of,
+     * or one that came after it, there or by the clock. A server that went back may show one that was replaced; and one this
+     * phone sent, and never heard whether it was taken, may have been thrown away.
+     */
+    fun hasCode(key: Status.Key, status: Status): Boolean {
+        val code = key.code ?: return false
+        val mine = keys.firstOrNull { it.id == key.keyId } ?: return true
+        if (code.id in mine.asked) return false
+        val last = mine.code ?: return true
+        return code.id == last.id || last.mark in status.marks || code.createdAt > last.at
+    }
+
+    /** The same from what this phone last heard, before anybody is asked. */
+    val codeHeard: Boolean? get() = if (keys.firstOrNull { it.id == current }?.code != null) true else if (seen == null) null else false
+
+    /** The person has this one: they saved it here, or just typed it. */
+    fun onPaper(key: String, id: String, at: Long, status: Status): Local =
+        on(key) { held -> held.copy(code = Paper(id, at, status.marks.lastOrNull().orEmpty()), asked = held.asked - id) }
+
+    /** After hearing the server: the newest code of each key this phone has, and how far it has got. */
+    fun hearing(status: Status): Local {
+        val heard = status.keys.fold(this) { next, key ->
+            val code = key.code
+            if (code == null || !hasCode(key, status) || keys.any { it.id == key.keyId && it.code?.id == code.id }) next else next.onPaper(key.keyId, code.id, code.createdAt, status)
+        }
+        return heard.copy(seen = Rules.follow(seen, status.now, status.change, status.marks))
     }
 
     fun json(): String = JSONObject()
         .put("v", 1)
         .put("current", current ?: JSONObject.NULL)
-        .put("keys", JSONArray(keys.map { k -> JSONObject().put("id", k.id).put("root", k.root).also { if (k.unused) it.put("unused", true) } }))
+        .put("keys", JSONArray(keys.map(::heldJson)))
         .put("making", making?.let { makingJson(it) } ?: JSONObject.NULL)
-        .put("seen", seen?.let { JSONObject().put("change", it.change).put("at", it.at).put("code", it.code ?: JSONObject.NULL) } ?: JSONObject.NULL)
+        .put("seen", seen?.let { s -> JSONObject().put("change", s.change).put("mark", s.mark).put("at", s.at).also { if (s.away != null) it.put("away", s.away) } } ?: JSONObject.NULL)
         .toString()
 
     companion object {
         /** What [json] wrote. Null for anything else: another version's, or damaged; never taken as "no key". */
         fun of(text: String): Local? = try {
             val o = JSONObject(text)
-            val keys = o.getJSONArray("keys").objects().map { HeldKey(it.getString("id"), it.getString("root"), it.optBoolean("unused")) }
+            val keys = o.getJSONArray("keys").objects().map(::heldOf)
             if (o.getInt("v") != 1 || keys.any { !Format.isId(it.id) || fromBase64Url(it.root, Format.KEY_BYTES) == null }) null
             else Local(
                 o.stringOrNull("current"),
                 keys,
                 if (o.isNull("making")) null else makingOf(o.getJSONObject("making")),
-                if (o.isNull("seen")) null else o.getJSONObject("seen").let { Seen(it.getLong("change"), it.getLong("at"), it.stringOrNull("code")) },
+                if (o.isNull("seen")) null else o.getJSONObject("seen").let { Rules.LastSeen(it.getLong("change"), it.getString("mark"), it.getLong("at"), it.longOrNull("away")) },
             )
         } catch (e: JSONException) {
             null
         }
+
+        private fun heldJson(k: HeldKey) = JSONObject().put("id", k.id).put("root", k.root).also {
+            if (k.code != null) it.put("code", JSONObject().put("id", k.code.id).put("at", k.code.at).put("mark", k.code.mark))
+            if (k.asked.isNotEmpty()) it.put("asked", JSONArray(k.asked))
+            if (k.unused) it.put("unused", true)
+        }
+        private fun heldOf(o: JSONObject) = HeldKey(
+            o.getString("id"), o.getString("root"), o.optJSONObject("code")?.let { Paper(it.getString("id"), it.getLong("at"), it.getString("mark")) },
+            o.optJSONArray("asked")?.texts().orEmpty(), o.optBoolean("unused"),
+        )
 
         private fun madeJson(c: MadeCopy) = c.wire().put("version", c.version).put("entry", c.entry)
         private fun madeOf(o: JSONObject) = MadeCopy(

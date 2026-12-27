@@ -178,10 +178,13 @@ class DirectKeysTest {
         assertEquals(listOf(true, false), phone.status().key!!.copies.map { it.endsAt != null })
         assertEquals("the new half may not have left the phone, and there is no other way back", "no_code", reason { phone.rotate(now = true) })
         phone.rotate(now = true, withoutCode = true)
-        assertEquals(1, cloud.entries.size)
+        assertEquals("what is left of those that were destroyed stays a month", 3, cloud.entries.size)
         val lagging = MemoryPersonalStore().apply { add(Format.accountTag("default", userId), before) }
         assertEquals("an old half opens nothing", LockedReason.OTHER_HALF, locked(device(lagging).full()).why)
         assertArrayEquals(first.key.bytes, opened(device(cloud).full()).key.bytes)
+        clock(on = 30 * 86_400_000L)
+        assertArrayEquals(first.key.bytes, opened(phone.full()).key.bytes)
+        assertEquals(1, cloud.entries.size)
     }
 
     @Test fun startingOverKeepsTheKeyGivenUpAndThePersonCanGoBack() = runBlocking<Unit> {
@@ -410,13 +413,21 @@ class DirectKeysTest {
         assertEquals(Forgotten.Done, phone.forget())
         assertNull(store.text)
         assertEquals(Opened.How.RESTORED, opened(phone.full()).how)
-        assertEquals("the server still has the account's key", "not_deleted", reason { phone.erase() })
+        for (confirmed in listOf(true, false)) assertEquals("the server still has the account's key", "not_deleted", reason { phone.erase(confirmed) })
+        // "Delete my account" didn't go through because the session had ended: that isn't a deletion.
+        val ended = device(cloud, store, user = "")
+        assertEquals("unauthorized", reason { ended.erase(confirmed = false) })
         assertArrayEquals(first.key.bytes, opened(phone.full()).key.bytes)
+        assertEquals(1, cloud.entries.size)
+        val other = MemoryDeviceStore(store.text)
         NodeServer.control("delete?user=$userId")
         assertEquals("gone", reason { phone.full() })
-        phone.erase()
+        phone.erase(confirmed = false)
         assertTrue(cloud.entries.isEmpty())
         assertNull(store.text)
+        // The session went with the account: only the app has heard that it is deleted.
+        device(cloud, other, user = "").erase(confirmed = true)
+        assertNull(other.text)
         // Signed up again with the same id: another account, at once.
         assertEquals(Opened.How.CREATED, opened(device(cloud, store).full()).how)
     }
@@ -442,10 +453,16 @@ class DirectKeysTest {
         assertEquals("behind", back.problem)
         assertTrue(back.checked)
         assertEquals(false, back.code)
+        // Nor does changing its halves make the old code good.
+        phone.rotate()
+        assertEquals(false, opened(phone.full()).code)
         phone.save(phone.newCode())
         val mended = opened(phone.full())
-        assertNull(mended.problem)
+        assertEquals("it isn't the server this phone knew, for all that", "behind", mended.problem)
         assertEquals(true, mended.code)
+        // It is there to stay: after a week it is taken for good.
+        clock(on = 7 * 86_400_000L)
+        assertNull(opened(phone.full()).problem)
         // From before a start over: the key in use stays in use, and nothing is cleared out of the cloud.
         keep("before")
         val second = opened(phone.startOver())
@@ -465,9 +482,95 @@ class DirectKeysTest {
         put("before")
         val again = opened(phone.takeBack(second.key))
         assertTrue(again.checked)
-        assertNull(again.problem)
+        assertEquals("behind", again.problem)
         assertEquals(listOf(first.key.id), again.older.map { it.id })
         assertEquals(second.key.id, opened(device(cloud).full()).key.id)
+    }
+
+    @Test fun whatIsDoneOnTheWrongDatabaseGoesWithIt() = runBlocking<Unit> {
+        // Somebody with no cloud: the paper is all there is. Yesterday's data for an hour, and the app offers a code.
+        val phone = device(null)
+        val first = opened(phone.full())
+        phone.save(phone.newCode())
+        keep("old")
+        repeat(2) { clock(on = 1); phone.save(phone.newCode()) }
+        keep("right")
+        put("old")
+        assertEquals(false, opened(phone.full()).code)
+        clock(on = 1)
+        val paper = phone.newCode()
+        phone.save(paper)
+        assertEquals(true, opened(phone.full()).code)
+        assertEquals("it goes with this server, if the other one comes back", Forgotten.Kept(listOf(first.key.id)), phone.forget())
+        put("right")
+        val after = opened(phone.full())
+        assertNull(after.problem)
+        assertEquals(false, after.code)
+        assertEquals("code_wrong", reason { device(null).restore(paper.code) })
+        assertEquals(Forgotten.Kept(listOf(first.key.id)), phone.forget())
+        phone.save(phone.newCode())
+        assertEquals(Forgotten.Done, phone.forget())
+
+        // A start over in that hour, and others who go on changing things there, as many as there were or more.
+        userId = UUID.randomUUID().toString()
+        val mine = device()
+        val other = device()
+        mine.full()
+        val code = mine.newCode()
+        mine.save(code)
+        other.restore(code.code)
+        keep("old")
+        clock(on = 1)
+        val second = opened(mine.startOver())
+        keep("right")
+        put("old")
+        repeat(3) {
+            other.rotate()
+            val here = opened(mine.full())
+            assertEquals(second.key.id, here.key.id)
+            assertFalse(here.checked)
+            assertEquals("behind", here.problem)
+        }
+        val third = opened(other.startOver())
+        put("right")
+        assertNull(opened(mine.full()).problem)
+        val theirs = opened(other.full())
+        assertEquals("the key in use there since", third.key.id, theirs.key.id)
+        assertFalse(theirs.checked)
+        assertEquals("behind", theirs.problem)
+
+        // A rotation, now, and then the data of an hour before: what was left of the old pair opens the key.
+        userId = UUID.randomUUID().toString()
+        val cloud = MemoryPersonalStore()
+        val last = device(cloud)
+        val its = opened(last.full())
+        last.save(last.newCode())
+        keep("before")
+        last.rotate(everywhere = true, now = true)
+        keep("after")
+        put("before")
+        assertArrayEquals(its.key.bytes, opened(device(cloud).full()).key.bytes)
+        put("after")
+        assertEquals(2, cloud.entries.size)
+        clock(on = 30 * 86_400_000L)
+        assertArrayEquals(its.key.bytes, opened(last.full()).key.bytes)
+        assertEquals("and a month later it goes", 1, cloud.entries.size)
+    }
+
+    @Test fun aCodeWhoseSavingWasNeverAnsweredIsOnNobodysPaper() = runBlocking<Unit> {
+        val phone = device(null)
+        val first = opened(phone.full())
+        phone.save(phone.newCode())
+        clock(on = 1)
+        val lost = phone.newCode()
+        NodeServer.control("lose")
+        assertEquals("the app says that it couldn't, and the person throws it away", "offline", reason { phone.save(lost) })
+        assertEquals("but it got there", 3L, phone.status().key!!.version)
+        assertEquals(false, opened(phone.full()).code)
+        assertEquals(Forgotten.Kept(listOf(first.key.id)), phone.forget())
+        phone.save(lost)
+        assertEquals(true, opened(phone.full()).code)
+        assertArrayEquals(first.key.bytes, opened(device(null).restore(lost.code)).key.bytes)
     }
 
     @Test fun aHalfGoesOnlyWhenItsServerSaysThatItDestroyedItsCopy() = runBlocking<Unit> {
@@ -519,8 +622,8 @@ class DirectKeysTest {
      */
     @Test fun fromEveryWayAPhoneMayFindThingsItSaysWhatTheOthersSay() = runBlocking<Unit> {
         val ways = JSONArray(NodeServer.control("ways")).objects()
-        assertTrue("${ways.size} ways", ways.size > 3000)
-        for (account in 0..2) {
+        assertTrue("${ways.size} ways", ways.size > 4000)
+        for ((account, code) in listOf(0 to false, 1 to false, 2 to false, 1 to true)) {
             // The account as another phone made it, once, and put back as it was for each.
             userId = UUID.randomUUID().toString()
             val tag = Format.accountTag("default", userId)
@@ -531,14 +634,17 @@ class DirectKeysTest {
                 keys["given"] = keys.getValue("own")
                 keys["own"] = opened(device(made).startOver()).key.bytes
             }
+            if (code) device(made).let { it.full(); it.save(it.newCode()) }
             val ids = keys.mapValues { Format.keyId(it.value, userId) }
             val foreign = Format.Half(Format.newId(), Format.newId(), 1, clock(), Format.random(32))
             keep("base")
             clock(on = 11 * 60_000)
-            for (way in ways.filter { it.getInt("account") == account }) {
+            val there = device(made).status()
+            for (way in ways.filter { it.getInt("account") == account && it.getBoolean("code") == code }) {
                 put("base")
                 val has = way.getString("has").split(' ').filter { it.isNotEmpty() }
-                val store = MemoryDeviceStore(if (has.isEmpty()) null else Local(ids[way.getString("uses")], has.map { HeldKey(ids.getValue(it), keys.getValue(it).base64Url()) }).json())
+                val held = has.map { HeldKey(ids.getValue(it), keys.getValue(it).base64Url()) }
+                val store = MemoryDeviceStore(if (has.isEmpty()) null else remembered(way, Local(ids[way.getString("uses")], held), there).json())
                 val holds = way.getString("cloud")
                 val cloud = MemoryPersonalStore()
                 for (entry in made.entries) if (holds.split(' ').any { it in ids && ids.getValue(it) in entry.text }) cloud.add(tag, entry)
@@ -554,6 +660,36 @@ class DirectKeysTest {
                 assertEquals("$way", listOf(way.getString("said"), way.getString("left")), listOf(said(r, name), left))
             }
         }
+    }
+
+    /** What this phone has written down of the server and of the paper, as test/ways.ts has it. */
+    private fun remembered(way: JSONObject, local: Local, there: Status): Local {
+        val day = 86_400_000L
+        val key = there.key
+        val last = there.marks.lastOrNull()?.let { Rules.LastSeen(there.change, it, there.now) }
+        val other = Rules.LastSeen(there.change, Format.newId(), there.now)
+        val seen = when (val s = way.getString("seen")) {
+            "" -> null
+            "last" -> last
+            "first" -> Rules.LastSeen(1, there.marks.first(), key!!.since - 1)
+            "another's" -> other
+            "another's for a day" -> other.copy(away = there.now - day)
+            "another's for a week" -> other.copy(away = there.now - 8 * day)
+            else -> throw AssertionError(s)
+        }
+        val (id, at) = key?.code?.let { it.id to it.createdAt } ?: (Format.newId() to there.now)
+        val with = { held: HeldKey ->
+            when (val p = way.getString("paper")) {
+                "" -> held
+                "it" -> held.copy(code = Paper(id, at, there.marks.last()))
+                "before" -> held.copy(code = Paper(Format.newId(), at + 1, there.marks.first()))
+                "before elsewhere" -> held.copy(code = Paper(Format.newId(), at - 1, Format.newId()))
+                "after elsewhere" -> held.copy(code = Paper(Format.newId(), at + 1, Format.newId()))
+                "never answered" -> held.copy(asked = listOf(id))
+                else -> throw AssertionError(p)
+            }
+        }
+        return local.copy(seen = seen).let { if (key == null) it else it.on(key.keyId, with) }
     }
 
     /** A cloud that says no to whoever asks what it has. */
@@ -584,6 +720,7 @@ class DirectKeysTest {
             "forget" -> phone.forget()
             "code" -> "done".also { phone.save(phone.newCode()) }
             "rotate" -> "done".also { phone.rotate() }
+            "rotate now" -> "done".also { phone.rotate(now = true) }
             "rotate everywhere now" -> "done".also { phone.rotate(everywhere = true, now = true, withoutCode = true) }
             else -> phone.takeBack(RootKey(keys.getValue(call.removePrefix("take "))))
         }
@@ -611,7 +748,12 @@ class DirectKeysTest {
 
     private fun left(local: Local, status: Status, name: (String) -> String): String {
         val names = { ids: List<String> -> ids.map(name).sorted().joinToString(" ").ifEmpty { "none" } }
+        val seen = local.seen
+        val own = local.keys.firstOrNull { it.id == status.key?.keyId }
+        val server = if (seen == null) "nothing" else if (seen.mark == status.marks.lastOrNull()) "its last change" else if (seen.mark in status.marks) "a change of its" else "another server"
+        val paper = if (own?.code == null) "none" else if (own.code.id == status.key?.code?.id) "it" else "another"
         return "phone: ${names(local.keys.map { it.id })}, uses ${local.current?.let(name) ?: "none"}; " +
+            "remembers $server${if (seen?.away == null) "" else " and this one since"}, code $paper, unanswered ${own?.asked?.size ?: 0}; " +
             "account: ${status.key?.let { name(it.keyId) } ?: "none"}, given up ${names(status.givenUp.map { it.keyId })}"
     }
 

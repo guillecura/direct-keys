@@ -85,7 +85,8 @@ export function world(o: Partial<KeyServerOptions> & { store?: KeyStore } = {}) 
     const keys: Keys = createKeys({
       userId: session.userId,
       server: (method, path, body) => power(() => call(method, path, body)),
-      device: { read: () => power(() => local.read()), write: (text) => power(() => local.write(text)) },
+      // Each is another phone, and not another tab of one page: nothing to take turns over.
+      device: { read: () => power(() => local.read()), write: (text) => power(() => local.write(text)), alone: null },
       personal: personal && {
         place: personal.place,
         list: (account) => power(() => personal.list(account)),

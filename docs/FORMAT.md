@@ -121,8 +121,8 @@ It has not been reviewed by a cryptographer. It uses standard pieces the usual w
    that here, and the root key opened has to give the key id that came with half A, which does commit to it: by 16 bytes of
    a SHA-256, so 128 bits against finding another key for an id, and 64 against making two of one's own with the same.
 5. **Going back in time.** A server that kept an old half B, or a database restored from a backup, can bring back a copy
-   that was ended, or a key that was given up. A device that has the key notices, by a count of the changes that only goes
-   up; a new one can't.
+   that was ended, or a key that was given up. A device that has the key notices, by the name of the last change it saw; a
+   new one can't.
 6. **One source of randomness.** The root key and both halves come from the same device's generator. A bad one breaks all
    of it, and nothing here mixes in another.
 7. **The five minutes** are the app's to say truly, and the whole of what stands between a cloud and the key.

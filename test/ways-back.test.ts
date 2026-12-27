@@ -276,9 +276,133 @@ test("a server restored from before the last recovery code: the phone says that 
   const three = await phone.keys.newCode();
   await three.save();
   const after = opened(await phone.open());
-  assert.deepEqual([after.problem, after.code], [null, true]);
+  assert.deepEqual([after.problem, after.code], ["behind", true], "it isn't the server this phone knew, for all that");
   assert.equal(opened(await tablet.open()).code, true);
   assert.equal(root(await w.device({ personal: null }).keys.restore(three.code)), first);
+  // It is there to stay: after a week it is taken for good.
+  w.clock.now += 7 * DAY;
+  assert.deepEqual([opened(await phone.open()).problem, opened(await phone.open()).code], [null, true]);
+});
+
+test("a code saved on the wrong database isn't taken for one that opens the key, and a sign-out doesn't count on it", async () => {
+  // Somebody with no cloud (a browser, or who said no to Drive): the paper is all there is.
+  const w = world();
+  const phone = w.device({ personal: null });
+  const first = root(await phone.open());
+  const code = async () => { const c = await phone.keys.newCode(); await c.save(); w.clock.now += DAY; return c.code; };
+  await code();
+  const old = await backup(w);
+  for (let i = 0; i < 3; i += 1) await code();
+  const right = await backup(w);
+  // Yesterday's data for an hour: the app is told that there is no code, offers one, and the person throws the others away.
+  await restored(w, old);
+  const during = opened(await phone.open());
+  assert.deepEqual([during.code, during.problem], [false, "behind"]);
+  const paper = await code();
+  phone.signIn();
+  assert.equal(opened(await phone.open()).code, true);
+  assert.deepEqual(await phone.keys.forget(), { done: false, last: [during.key.id] }, "it goes with this server, if the other one comes back");
+  await restored(w, right);
+  phone.signIn();
+  const after = opened(await phone.open());
+  assert.deepEqual([after.problem, after.code], [null, false], "the server is the one it knew, and the paper isn't");
+  assert.equal(await reasonOf(w.device({ personal: null, signedInAt: w.clock.now }).keys.restore(paper)), "code_wrong");
+  assert.deepEqual(await phone.keys.forget(), { done: false, last: [after.key.id] });
+  const last = await code();
+  assert.equal(opened(await phone.open()).code, true);
+  assert.deepEqual(await phone.keys.forget(), { done: true });
+  assert.equal(root(await w.device({ personal: null, signedInAt: w.clock.now }).keys.restore(last)), first);
+
+  // The same with what another phone saves there, for one that hears of it; and an older paper that turns up is one.
+  const v = world();
+  const [one, two] = [v.device(), v.device()];
+  await one.open();
+  const shared = await one.keys.newCode();
+  await shared.save();
+  await two.keys.restore(shared.code);
+  const before = await backup(v);
+  v.clock.now += MINUTE;
+  await (await two.keys.newCode()).save();
+  await one.open();
+  const good = await backup(v);
+  await restored(v, before);
+  v.clock.now += MINUTE;
+  await (await two.keys.newCode()).save();
+  assert.equal(opened(await one.open()).code, true);
+  await restored(v, good);
+  for (const d of [one, two]) assert.equal(opened(await d.open()).code, false);
+  await restored(v, before);
+  assert.equal(opened(await one.keys.restore(shared.code)).code, true, "they have just typed it");
+  assert.equal(opened(await one.open()).code, true);
+});
+
+test("a code that another phone saves is news, though it is of the same millisecond or the server's clock was put back", async () => {
+  const w = world();
+  const [one, two] = [w.device(), w.device()];
+  await one.open();
+  const code = await one.keys.newCode();
+  await code.save();
+  await two.keys.restore(code.code);
+  for (const later of [0, -60 * MINUTE]) {
+    w.clock.now += later;
+    await (await two.keys.newCode()).save();
+    assert.equal(opened(await one.open()).code, true);
+  }
+});
+
+test("a rotation on a server that went back doesn't make its old code good", async () => {
+  const w = world();
+  const phone = w.device();
+  await phone.open();
+  await (await phone.keys.newCode()).save();
+  const old = await backup(w);
+  w.clock.now += DAY;
+  const two = await phone.keys.newCode();
+  await two.save();
+  await restored(w, old);
+  for (let i = 0; i < 3; i += 1) {
+    const r = opened(await phone.open());
+    assert.deepEqual([r.code, r.problem], [false, "behind"]);
+    assert.equal(await reasonOf(phone.keys.rotate({ now: true })), "no_code");
+    await phone.keys.rotate();
+  }
+  w.clock.now += 8 * DAY;
+  assert.deepEqual([opened(await phone.open()).problem, opened(await phone.open()).code], [null, false], "nor does the time that makes the server good");
+  assert.equal(await reasonOf(w.device({ personal: null }).keys.restore(two.code)), "code_wrong");
+});
+
+test("a code whose saving was never answered may be on nobody's paper: another is offered", async () => {
+  const w = world();
+  const phone = w.device({ personal: null });
+  const first = root(await phone.open());
+  await (await phone.keys.newCode()).save();
+  w.clock.now += DAY;
+  const real = w.server.fetch;
+  w.server.fetch = async (req) => { const r = await real(req); if (new URL(req.url).pathname === "/keys/code") throw new TypeError("the answer was lost"); return r; };
+  const lost = await phone.keys.newCode();
+  assert.equal(await reasonOf(lost.save()), "offline", "the app says that it couldn't, and the person throws it away");
+  w.server.fetch = real;
+  assert.equal((await w.server.status(ANA)).key!.version, 3, "but it got there, and the one before is no more");
+  assert.equal(opened(await phone.open()).code, false);
+  assert.equal((await phone.keys.forget()).done, false);
+  // The same paper, tried again, is good.
+  await lost.save();
+  assert.equal(opened(await phone.open()).code, true);
+  assert.equal(root(await w.device({ personal: null }).keys.restore(lost.code)), first);
+
+  // One that didn't get there, and another that did, and is the paper the person has. The data of before is put back, and the
+  // first one arrives after all.
+  const before = await backup(w);
+  w.clock.now += DAY;
+  let lands: (() => Promise<Response>) | null = null;
+  w.server.fetch = async (req) => { const copy = req.clone(); if (new URL(req.url).pathname !== "/keys/code") return real(req); lands = () => real(copy as Request); throw new TypeError("timed out"); };
+  assert.equal(await reasonOf((await phone.keys.newCode()).save()), "offline");
+  w.server.fetch = real;
+  await (await phone.keys.newCode()).save();
+  await restored(w, before);
+  w.clock.now += MINUTE;
+  assert.equal((await lands!()).status, 200);
+  assert.equal(opened(await phone.open()).code, false, "nobody has it");
 });
 
 test("a server restored from before a start over: the key in use stays in use, and the app is told", async () => {
@@ -307,9 +431,99 @@ test("a server restored from before a start over: the key in use stays in use, a
   // Or the backup is there to stay: the person signs in, and the app puts the key back.
   await restored(w, wrong);
   const back = opened(await phone.keys.takeBack(opened(await phone.open()).key));
-  assert.deepEqual([back.key.id, back.checked, back.problem, back.personal], [second.key.id, true, null, "kept"]);
+  assert.deepEqual([back.key.id, back.checked, back.problem, back.personal], [second.key.id, true, "behind", "kept"]);
+  w.clock.now += 7 * DAY;
+  assert.equal(opened(await phone.open()).problem, null);
+  phone.signIn();
   assert.equal(await newPhone(w, phone), root(second));
   assert.deepEqual((await w.server.status(ANA)).givenUp.map((k) => k.keyId), [first.key.id]);
+});
+
+test("however much others change on the backup, it isn't the server this phone knew: the key in use stays in use", async () => {
+  for (const more of [0, 1, 2, 3, 20]) {
+    const w = world();
+    const [phone, other] = [w.device(), w.device()];
+    await phone.open();
+    const code = await phone.keys.newCode();
+    await code.save();
+    await other.keys.restore(code.code);
+    const old = await backup(w);
+    w.clock.now += DAY;
+    phone.signIn();
+    const second = opened(await phone.keys.startOver());
+    await (await phone.keys.newCode()).save();
+    const right = await backup(w);
+    await restored(w, old);
+    for (let i = 0; i < more; i += 1) { w.clock.now += MINUTE; if (i % 2) await (await other.keys.newCode()).save(); else await other.keys.rotate(); }
+    const r = opened(await phone.open());
+    assert.deepEqual([r.key.id, r.checked, r.problem, r.code], [second.key.id, false, "behind", null], `${more} changes`);
+    await restored(w, right);
+    assert.deepEqual([opened(await phone.open()).problem, opened(await phone.open()).code], [null, true]);
+  }
+});
+
+test("a start over on the wrong database: what was sealed since is sealed with a key that only this phone has, and it says so", async () => {
+  const w = world();
+  const phone = w.device();
+  const first = opened(await phone.open());
+  const old = await backup(w);
+  for (let i = 0; i < 5; i += 1) { w.clock.now += MINUTE; await phone.keys.rotate(); }
+  const right = await backup(w);
+  await restored(w, old);
+  await phone.open();
+  const third = opened(await phone.keys.startOver());
+  w.clock.now += 50 * MINUTE;
+  await restored(w, right);
+  phone.signIn();
+  const r = opened(await phone.open());
+  assert.deepEqual([r.key.id, r.checked, r.problem], [third.key.id, false, "behind"]);
+  assert.deepEqual(await phone.keys.forget(), { done: false, last: [third.key.id] }, "the other one's half is in the cloud");
+  const back = opened(await phone.keys.takeBack(r.key));
+  assert.deepEqual([back.key.id, back.checked, back.problem, back.older.map((k) => k.id)], [third.key.id, true, null, [first.key.id]]);
+  assert.equal(await newPhone(w, phone), root(third));
+});
+
+test("a rotation now, and then the data of an hour before: what was left of the old pair opens the key for a month", async () => {
+  for (const everywhere of [false, true]) {
+    const w = world();
+    const phone = w.device();
+    const cloud = phone.personal as Cloud;
+    const first = root(await phone.open());
+    await (await phone.keys.newCode()).save();
+    const before = await backup(w);
+    w.clock.now += DAY;
+    await phone.keys.rotate({ everywhere, now: true });
+    const after = await backup(w);
+    // The phone is lost before it is opened again.
+    for (const day of [0, 28]) {
+      w.clock.now += day * DAY;
+      await restored(w, before);
+      assert.equal(await newPhone(w, phone), first);
+      await restored(w, after);
+      assert.equal(await newPhone(w, phone), first);
+    }
+    w.clock.now += 2 * DAY;
+    await phone.open();
+    assert.equal(cloud.entries.size, 1, "and then it goes");
+    assert.equal(await newPhone(w, phone), first);
+  }
+});
+
+test("somebody new, whose first start was cut and who installed the app again: lost, with nothing to lose, and they start over", async () => {
+  const w = world();
+  const [cloud, local] = [memoryPersonal(), memoryDevice()];
+  const real = w.server.fetch;
+  w.server.fetch = async (req) => { if (req.method === "POST") throw new TypeError("no network"); return real(req); };
+  assert.equal((await w.device({ personal: cloud, store: local }).open()).state, "later");
+  w.server.fetch = real;
+  w.clock.now += 11 * MINUTE;
+  // An old session will do: there is no key to take the place of.
+  const again = w.device({ personal: cloud, signedInAt: 0 });
+  assert.equal(await why(again), "lost");
+  const over = opened(await again.keys.startOver());
+  assert.deepEqual([over.how, w.events.map((e) => e.type)], ["created", ["created"]], "nobody is told that a key was replaced");
+  // And the first phone comes back, with its own still under way.
+  assert.equal(root(await w.device({ personal: cloud, store: local, signedInAt: w.clock.now }).open()), root(over));
 });
 
 test("after a server went back, what another phone does there is news, not the past", async () => {
@@ -414,25 +628,42 @@ test("a first key another phone is making right now is waited for, and isn't tak
   assert.equal(await why(next), "lost");
 });
 
-test("erase() is for an account that was deleted: while the server has its key, it says no", async () => {
+test("erase() is for an account that was deleted, and a session that ended doesn't say that it was: the server does, or the app", async () => {
   const w = world();
   const phone = w.device();
+  const { keys, session, personal, local } = phone;
   const first = root(await phone.open());
-  assert.equal(await reasonOf(phone.keys.erase()), "not_deleted");
-  assert.equal(root(await phone.open()), first);
+  const reasons = async () => [await reasonOf(keys.erase({ confirmed: true })), await reasonOf(keys.erase({ confirmed: false }))];
+  assert.deepEqual(await reasons(), ["not_deleted", "not_deleted"], "the account is alive, whatever the app says");
+  // "Delete my account" didn't go through because the session had ended: the likeliest reason of all.
+  session.userId = "";
+  assert.equal(await reasonOf(keys.erase({ confirmed: false })), "unauthorized");
+  session.userId = ANA;
   const real = w.server.fetch;
   w.server.fetch = async () => { throw new TypeError("no network"); };
-  assert.equal(await reasonOf(phone.keys.erase()), "offline", "nor when it can't be asked");
+  assert.deepEqual(await reasons(), ["offline", "offline"], "nor when nobody can be asked");
   w.server.fetch = real;
+  assert.deepEqual([root(await phone.open()), (personal as Cloud).entries.size], [first, 1]);
+  await assert.rejects((keys.erase as () => Promise<void>)(), /confirmed/);
+
+  // Deleted: the server says it to a session from before, for a day.
+  const other = w.device({ personal: memoryPersonal(), store: memoryDevice((local as Memory).text) });
   await w.server.deleteUser(ANA);
-  // The session goes with the account in most sign-ins: nobody's session is what a deletion looks like.
-  const session = { ...phone.session };
-  phone.session.userId = "";
-  await phone.keys.erase();
-  assert.deepEqual([(phone.local as Memory).text, (phone.personal as Cloud).entries.size], [null, 0]);
-  const again = w.device({ personal: memoryPersonal(), store: memoryDevice() });
-  again.session.signedInAt = session.signedInAt;
-  await again.keys.erase();
+  await other.keys.erase({ confirmed: false });
+  assert.equal((other.local as Memory).text, null);
+  // But in most sign-ins the session goes with the account, and only the app has heard it.
+  session.userId = "";
+  assert.equal(await reasonOf(keys.erase({ confirmed: false })), "unauthorized");
+  await keys.erase({ confirmed: true });
+  assert.deepEqual([(local as Memory).text, (personal as Cloud).entries.size], [null, 0]);
+  // A server that has no key and no note of it: a row taken away by a trigger, or a table that was lost.
+  const v = world();
+  const third = v.device();
+  await third.open();
+  await v.store.remove(ANA, (await v.store.read(ANA))!.rev);
+  assert.equal(await reasonOf(third.keys.erase({ confirmed: false })), "not_deleted");
+  await third.keys.erase({ confirmed: true });
+  assert.equal((third.local as Memory).text, null);
 });
 
 test("a rotation that failed isn't done days later: its copy goes in, and nothing else ends", async () => {
@@ -632,6 +863,8 @@ export function mistakes(keys: Keys, older: OlderKey[], store: KeyStore, device:
   void keys.startOver(older[0]);
   // @ts-expect-error a key that this device may not have
   void keys.takeBack(older[0]!.key);
+  // @ts-expect-error whether the server has confirmed that the account is deleted
+  void keys.erase();
   // @ts-expect-error where the person's half goes
   createKeys({ userId: ANA, server, device });
   // @ts-expect-error who hears of it
@@ -759,9 +992,9 @@ test("the recovery code, a key taken back, one the app brings, a rotation everyw
   ));
   await t.test("erase()", () => cutEverywhere(
     async (w) => { const phone = w.device(); const key = root(await phone.open()); await w.server.deleteUser(ANA); return { phone, key }; },
-    (d) => d.keys.erase(),
+    (d) => d.keys.erase({ confirmed: true }),
     async (_w, d) => {
-      await d.keys.erase();
+      await d.keys.erase({ confirmed: true });
       assert.deepEqual([(d.local as Memory).text, (d.personal as Cloud).entries.size], [null, 0]);
     },
   ));
@@ -771,17 +1004,26 @@ test("the recovery code, a key taken back, one the app brings, a rotation everyw
 
 test("from every way a phone may find things, no call loses a key: the account's at hand is used, and each is kept and said", async () => {
   for (const way of ways) {
-    const { w, phone, id, local, cloud, run } = await phoneIn(way);
+    const { w, phone, id, local, cloud, paper, run } = await phoneIn(way);
     const r = await run();
     const s = await w.server.status(ANA);
     const line = `${JSON.stringify(way)}: ${typeof r === "string" ? r : JSON.stringify("done" in r ? r : [r.state, r.state === "locked" && r.why])}`;
     const ok = (what: unknown, message: string) => assert.ok(what, `${message}, ${line}`);
     const has = way.has.split(" ").filter(Boolean);
+    // The key in use was put in place of the account's on a server that this one isn't: it stays in use, and the app is told.
+    const elsewhere = way.uses === "stray" && way.seen !== "" && way.seen !== "first";
+    const theirs = elsewhere ? id.stray : id.own;
     const left = way.call === "forget" && typeof r === "object" && "done" in r && r.done;
     const next = async () => { const n = await w.device({ personal: way.cloud === "none" ? null : cloud }).open({ create: false }); return n.state === "open" ? n.key.id : n.state; };
+    const typed = async () => { const n = paper && (await w.device({ personal: null }).keys.restore(paper)); return n && n.state === "open" && n.key.id; };
 
     // Nothing at hand is dropped, but by a sign-out that leaves a way to it; and nothing the server has.
-    for (const n of has) ok(left ? (await next()) === id[n] : local.text!.includes(id[n]!), `${n} is lost`);
+    for (const n of has) ok(left ? (await next()) === id[n] || (await typed()) === id[n] : local.text!.includes(id[n]!), `${n} is lost`);
+    // The code on the server is the person's unless this phone has heard of a later one, or was never answered when it sent it.
+    const good = way.code && !["after elsewhere", "never answered"].includes(way.paper);
+    if (typeof r === "object" && "state" in r && r.state === "open" && r.checked && r.how === "here") assert.equal(r.code, good, line);
+    if (left && !good && way.cloud === "none") ok(!has.includes("own"), "it signs out with no way back");
+    if (way.call === "rotate now" && r === "done") ok(good, "there is no other way back");
     const there = [s.key, ...s.givenUp].map((k) => k?.keyId);
     const destroyed = way.call === "rotate everywhere now" && r === "done" && has.includes("given") ? "given" : "";
     for (const n of ["own", "given"]) if (id[n]) assert.equal(there.includes(id[n]), n !== destroyed, `${n} on the server, ${line}`);
@@ -790,13 +1032,15 @@ test("from every way a phone may find things, no call loses a key: the account's
       const said = [...r.older.map((k) => k.id), ...(r.state === "open" ? [r.key.id] : [])];
       for (const n of has) ok(said.includes(id[n]!), `nobody hears of ${n}`);
       if (r.state !== "sign-in") for (const k of [...s.givenUp.map((g) => g.keyId), ...(way.brings ? [id[way.brings]!] : [])]) ok(said.includes(k), "nobody hears of one");
-      if (r.state === "open") assert.equal(s.key!.keyId, r.key.id, line);
+      if (r.state === "open" && elsewhere && way.call !== "open") throw new Error(line);
+      if (r.state === "open" && elsewhere) assert.deepEqual([r.key.id, r.checked, r.problem, r.code], [id.stray, false, "behind", null], line);
+      else if (r.state === "open") assert.equal(s.key!.keyId, r.key.id, line);
       if (way.call.startsWith("take ")) assert.equal(r.state === "open" && r.key.id, id[way.call.slice(5)], line);
       if (way.call === "startOver") ok(r.state === "open" && r.how === "created" && !Object.values(id).includes(r.key.id), "it doesn't start over");
       if (way.call === "openOlder" && way.cloud.includes("given")) ok(local.text?.includes(id.given!), "the half in the cloud isn't used");
       if (way.call === "open" || way.call === "openOlder") {
         if (id.own) assert.equal(s.key!.keyId, id.own, `another key in its place, ${line}`);
-        if (`${way.has} ${way.brings}`.includes("own")) assert.equal(r.state === "open" && r.key.id, id.own, line);
+        if (`${way.has} ${way.brings}`.includes("own")) assert.equal(r.state === "open" && r.key.id, theirs, line);
         if (!way.account && !way.create && !way.brings && !way.uses) assert.equal(s.key, null, `a key was made, ${line}`);
       }
     } else if (r === "done") {
@@ -806,7 +1050,7 @@ test("from every way a phone may find things, no call loses a key: the account's
     // And the next start uses the account's key, if it is at hand.
     if (!left) {
       const again = await phone.open({ create: false });
-      if (s.key && local.text?.includes(s.key.keyId)) assert.equal(again.state === "open" && again.key.id, s.key.keyId, line);
+      if (s.key && local.text?.includes(s.key.keyId)) assert.equal(again.state === "open" && again.key.id, elsewhere ? theirs : s.key.keyId, line);
     }
   }
 });
@@ -847,8 +1091,6 @@ async function history(seed: number, kind: "one key" | "start overs" | "backups"
   let right: { record: KeyRecord; good: Device[]; rounds: number } | null = null;
   const old: KeyRecord[] = [];
   const swap = async () => {
-    // What goes at once goes for good, whatever server it gets to: a rotation still on its way arrives before the change.
-    while (late.length) await late.shift()!();
     const now = await w.store.read(ANA);
     if (right && (right.rounds += 1) >= 3) {
       await restored(w, right.record);
@@ -869,7 +1111,7 @@ async function history(seed: number, kind: "one key" | "start overs" | "backups"
       const at = Math.floor(rnd() * phones.length);
       const { personal, local } = phones[at]!;
       const d = w.device({ personal, store: local, signedInAt: w.clock.now, cut: rnd() < 0.3 ? { at: 1 + Math.floor(rnd() * 10), after: rnd() < 0.5 } : undefined });
-      const what = pick(["open", "open", "open", "rotate", ...(right ? [] : ["rotate now"]), "code", ...(kind === "start overs" ? ["over", "back", "back"] : [])]);
+      const what = pick(["open", "open", "open", "rotate", "rotate now", "code", ...(kind === "start overs" ? ["over", "back", "back"] : [])]);
       // An app that keeps backups of nothing but its server's data knows that the account has a key.
       const create = kind !== "backups" || !had.some((x) => x.length);
       try {
@@ -926,6 +1168,107 @@ async function history(seed: number, kind: "one key" | "start overs" | "backups"
   return wrong;
 }
 
+/**
+ * The same, for what the app is told, taken at its word: people go on using it as its README says while the server has a
+ * backup in its place, and then the right data. A code that a phone says there is opens the key, a sign-out that says it is
+ * done leaves a way back, and the key in use never becomes an earlier one with nothing said.
+ */
+async function promises(seed: number): Promise<string[]> {
+  const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  const pick = <T>(xs: T[]) => xs[Math.floor(rnd() * xs.length)]!;
+  const wrong: string[] = [];
+  const many = { max: 1e9, windowMs: 3_600_000 };
+  const w = world({ limits: { releases: many, misses: many, changes: many } });
+  const real = w.server.fetch;
+  const late: (() => Promise<unknown>)[] = [];
+  let trouble = 0.12;
+  w.server.fetch = async (req) => {
+    const r = rnd();
+    if (r < trouble / 3) throw new TypeError("never got there");
+    if (r < (2 * trouble) / 3) { await real(req); throw new TypeError("the answer was lost"); }
+    if (r < trouble) { const copy = req.clone(); late.push(() => real(copy as Request)); throw new TypeError("timed out"); }
+    return real(req);
+  };
+  const shared = memoryPersonal();
+  const phones = [0, 1].map(() => ({ personal: pick([shared, memoryPersonal(), null]), store: memoryDevice() }));
+  const theCode = async () => (await w.store.read(ANA))?.record.keys.find((k) => k.endsAt === null)?.code?.id;
+  // The paper the person keeps: the last code a phone said it saved. Who has heard of it, and who failed to save another since.
+  let paper: { code: string; id: string } | null = null;
+  let [heard, failed] = [new Set<number>(), new Set<number>()];
+  let started = false;
+  const old: KeyRecord[] = [];
+  let right: KeyRecord | null = null;
+  for (let step = 0; step < 10; step += 1) {
+    const i = Math.floor(rnd() * 2);
+    const cut = rnd() < 0.1 ? { at: 1 + Math.floor(rnd() * 10), after: rnd() < 0.5 } : undefined;
+    const d = w.device({ ...phones[i]!, signedInAt: w.clock.now, cut });
+    const what = pick(["open", "open", "open", "code", "code", "rotate", "rotate now", ...(rnd() < 0.3 ? ["over", "back"] : [])]);
+    let saving = false;
+    try {
+      if (what === "rotate") await d.keys.rotate();
+      else if (what === "rotate now") await d.keys.rotate({ now: true, withoutCode: true });
+      else if (what === "over") { [started, paper] = [true, null]; await d.keys.startOver(); }
+      else {
+        const r = await d.open({ create: step < 2 });
+        const mine = r.older.find((k) => k.key);
+        if (what === "back" && mine) { [started, paper] = [true, null]; await d.keys.takeBack(mine.key!); }
+        // As the README's sample does: a code is offered when there is none.
+        if (what === "code" && r.state === "open" && (r.code === false || rnd() < 0.3)) {
+          const c = await d.keys.newCode();
+          saving = true;
+          await c.save();
+          [paper, heard, failed] = [{ code: c.code, id: (await theCode())! }, new Set([i]), new Set()];
+        } else if (r.state === "open" && r.checked && paper && paper.id === (await theCode())) heard.add(i);
+      }
+    } catch {
+      // The app says that it couldn't, and the person keeps the paper they had; or the phone died, and nobody said anything.
+      if (saving && cut && d.count >= cut.at) paper = null;
+      else if (saving) failed.add(i);
+    }
+    while (late.length && rnd() < 0.7) await late.shift()!();
+    const now = await w.store.read(ANA);
+    if (now && right && rnd() < 0.5) { await restored(w, right); right = null; }
+    else if (now && !right && old.length && rnd() < 0.2) { right = now.record; await restored(w, pick(old)); }
+    else if (now && !right) old.push(now.record);
+    w.clock.now += pick([MINUTE, DAY, 3 * DAY]);
+  }
+  while (late.length) await late.shift()!();
+  trouble = 0;
+  const now = () => ({ signedInAt: w.clock.now });
+  const opens = (key: string, ways: Promise<Opened>) => ways.then((x) => x.state === "open" && root(x) === key, () => false);
+  /** The person's paper is the last code this phone knows of, and nobody else failed to save another since. */
+  const knows = (i: number) => paper !== null && heard.has(i) && [...failed].every((j) => j === i);
+  /** Whether a new phone has that key, by this one's cloud or by the paper; null when this one can't know of the last. */
+  const again = async (key: string, i: number) =>
+    (await opens(key, w.device({ personal: phones[i]!.personal, ...now() }).open({ create: false }))) || (knows(i) ? opens(key, w.device({ personal: null, ...now() }).keys.restore(paper!.code)) : null);
+  // The first phone signs out: now and then while the backup is still there, and then the right data comes back.
+  const signsOut = async (knowing = false) => {
+    const d = w.device({ ...phones[0]!, ...now() });
+    const r = await d.open({ create: false });
+    // A backup of the very last thing it saw is, for all it can tell, the server it knew.
+    if (knowing && !phones[0]!.store.text?.includes('"away"')) return null;
+    return r.state === "open" && (await d.keys.forget()).done ? root(r) : null;
+  };
+  const early = right && rnd() < 0.5 ? await signsOut(true) : null;
+  if (right) await restored(w, right);
+  if (early && (await again(early, 0)) === false) wrong.push("a sign-out on the wrong server said it was done, and nothing brings the key back");
+  if (early) heard.delete(0); // It starts as a new phone from here.
+  for (const [i, p] of phones.entries()) {
+    const d = w.device({ ...p, ...now() });
+    const using = p.store.text ? (JSON.parse(p.store.text) as { current: string | null }).current : null;
+    let r = await d.open({ create: false });
+    if (r.state === "later") r = await d.open({ create: false });
+    if (using && !started && !(r.state === "open" && r.key.id === using)) wrong.push(`the key in use became an earlier one, and phone ${i} says ${r.state}`);
+    if (r.state !== "open") continue;
+    const key = root(r);
+    if (r.code === true && knows(i) && !(await opens(key, w.device({ personal: null, ...now() }).keys.restore(paper!.code)))) wrong.push(`phone ${i} says that there is a code, and the person's opens nothing`);
+    if (r.checked && r.problem === null && (r.personal === "kept" || r.personal === "added") && !(await opens(key, w.device({ personal: p.personal, ...now() }).open({ create: false })))) wrong.push(`the cloud is ${r.personal}, and a new phone doesn't open it`);
+  }
+  const late0 = await signsOut();
+  if (late0 && (await again(late0, 0)) === false) wrong.push("a sign-out says it is done, and nothing brings the key back");
+  return wrong;
+}
+
 /** How many of each kind: `HISTORIES=5000 node --test test/ways-back.test.ts` for a night of them. */
 const HISTORIES = Number(process.env.HISTORIES ?? 150);
 
@@ -933,4 +1276,8 @@ test("histories at random, with cuts, answers lost, requests that arrive late an
   for (const kind of ["one key", "start overs", "backups"] as const) {
     for (let seed = 1; seed <= HISTORIES; seed += 1) assert.deepEqual(await history(seed * 7919, kind), [], `${kind}, seed ${seed * 7919}`);
   }
+});
+
+test("histories at random over a server that has a backup in its place for a while: what the app is told is so", async () => {
+  for (let seed = 1; seed <= HISTORIES * 2; seed += 1) assert.deepEqual(await promises(seed * 7919), [], `seed ${seed * 7919}`);
 });

@@ -32,8 +32,8 @@ import kotlin.coroutines.resumeWithException
  *   account behind, and two phones in use each have their own. Each puts a copy of its own, which the server keeps side by
  *   side.
  * - Clearing the app's data may clear this too, and always takes the key: then only another phone or the code opens it.
- * - An app has 16 entries, of 4 KB. This uses one for each account signed in on the phone, two for a month after a
- *   rotation.
+ * - An app has 16 entries, of 4 KB. This uses one for each account signed in on the phone, and one more for a month after
+ *   each rotation.
  * - Storing anything with the backup flag off makes Block Store delete the app's cloud copy at the next sync. This always
  *   turns it on; if the app keeps something else in Block Store, it has to as well.
  */

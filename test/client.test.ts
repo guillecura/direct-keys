@@ -176,13 +176,16 @@ test("rotating changes the halves and not the key; the old pair waits a month, o
   assert.equal(await reasonOf(phone.keys.rotate({ now: true })), "no_code", "the new half may not have left the phone, and there is no other way back");
   assert.equal(cloud.entries.size, 2);
   await phone.keys.rotate({ now: true, withoutCode: true });
-  assert.equal(cloud.entries.size, 1, "the halves of what was destroyed go too");
+  assert.equal(cloud.entries.size, 3, "what is left of those that were destroyed opens nothing here, and stays a month");
   // Somebody who copied the old half: it opens nothing any more, with any session.
   const thief = w.device({ personal: lagging, store: memoryDevice() });
   lagging.entries.forEach((_, k) => { if (!before.has(k)) lagging.entries.delete(k); });
   const r = await thief.open();
   assert.deepEqual([r.state, "why" in r && r.why], ["locked", "other-half"]);
   assert.equal(await newPhone(w, phone), first);
+  w.clock.now += 30 * DAY;
+  await phone.open();
+  assert.equal(cloud.entries.size, 1);
 });
 
 test("rotating everywhere, now: only this cloud and the code are left, and the other phones put their own copy again", async () => {
@@ -241,8 +244,9 @@ test("two phones rotating at once: both finish, and both clouds open the key", a
   assert.equal(await newPhone(w, tablet), first);
   const { version, copies } = (await phone.keys.status()).key!;
   assert.equal(version, 3 + 4);
+  const taken = [...copies, ...(await w.store.read(ANA))!.record.ended].map((c) => c.id);
   for (const d of [phone, tablet]) {
-    for (const id of (d.personal as ReturnType<typeof memoryPersonal>).entries.keys()) assert.ok(copies.some((c) => id.endsWith(`/${c.id}`)), "nothing is left of a try that was refused");
+    for (const id of (d.personal as ReturnType<typeof memoryPersonal>).entries.keys()) assert.ok(taken.includes(id.split("/")[1]!), "nothing is left of a try that was refused");
   }
 });
 
@@ -424,6 +428,7 @@ test("an earlier key the server has destroyed: a phone that has it brings it bac
   const w = world();
   const phone = w.device();
   const first = opened(await phone.open());
+  w.clock.now += MINUTE;
   const next = w.device();
   const second = opened(await next.keys.startOver());
   w.clock.now += 31 * DAY;
@@ -532,9 +537,25 @@ test("the account deleted: what is left in the cloud opens nothing, and erase() 
   assert.equal(await reasonOf(phone.open()), "gone");
   assert.equal(await reasonOf(w.device({ personal: cloud }).open()), "gone");
   assert.equal(await reasonOf(w.device({ personal: null }).keys.restore(draft.code)), "gone");
-  await phone.keys.erase();
+  await phone.keys.erase({ confirmed: false });
   assert.equal(cloud.entries.size, 0);
   assert.equal((phone.local as ReturnType<typeof memoryDevice>).text, null);
+});
+
+test("an account deleted and signed up again: a phone that nobody cleared follows the new one, and keeps what it had", async () => {
+  const w = world();
+  const phone = w.device();
+  const first = opened(await phone.open()).key;
+  await (await phone.keys.newCode()).save();
+  await w.server.deleteUser(ANA);
+  w.clock.now += MINUTE;
+  const second = opened(await w.device().open()).key;
+  w.clock.now += MINUTE;
+  phone.signIn();
+  const r = await phone.open();
+  assert.ok(r.state === "locked");
+  assert.deepEqual([r.why, r.problem, r.older.map((k) => [k.id, k.key !== null])], ["other-half", null, [[first.id, true]]]);
+  assert.equal((await w.server.status(ANA)).key!.keyId, second.id);
 });
 
 test("a device store that can't be read, or that another version wrote, is never taken for an empty one", async () => {
@@ -560,41 +581,89 @@ test("the calls of one app wait for each other", async () => {
   assert.equal(new Set(rs.map(root)).size, 1);
 });
 
-test("two clients of one store wait for each other too, and two tabs with their lock: neither writes over a key it didn't know of", async () => {
-  for (const tabs of [false, true]) {
+/** Runs `work` on a platform with these `navigator.locks`, or with none. */
+async function platform<T>(locks: { request(name: string, work: () => Promise<unknown>): Promise<unknown> } | undefined, work: () => Promise<T>): Promise<T> {
+  Object.defineProperty(globalThis.navigator, "locks", { value: locks, configurable: true });
+  try {
+    return await work();
+  } finally {
+    delete (globalThis.navigator as { locks?: unknown }).locks;
+  }
+}
+/** One name, one at a time, as a browser does it for all of its tabs. */
+function someLocks() {
+  const last = new Map<string, Promise<unknown>>();
+  return {
+    names: last,
+    request<T>(name: string, work: () => Promise<T>): Promise<T> {
+      const next = (last.get(name) ?? Promise.resolve()).then(work);
+      last.set(name, next.catch(() => undefined));
+      return next;
+    },
+  };
+}
+
+test("two clients of one store wait for each other too, and so do two tabs: neither writes over a key it didn't know of", async () => {
+  const locks = someLocks();
+  const mine = someLocks();
+  for (const how of ["one object", "the platform's lock", "a lock of the app's"]) {
     const w = world();
     const call: KeyCall = async (method, path, body) => {
       const r = await w.send({ userId: ANA, signedInAt: T0 }, method, path, body);
       return { status: r.status, body: await r.json() };
     };
     const local = memoryDevice();
-    let last: Promise<unknown> = Promise.resolve();
-    const alone = <T>(work: () => Promise<T>): Promise<T> => {
-      const next = last.then(work);
-      last = next.catch(() => undefined);
-      return next;
-    };
-    const store = (): DeviceStore => (tabs ? { read: () => local.read(), write: (text) => local.write(text), alone } : local);
-    let onItsWay: Promise<void> | null = null;
-    const one = createKeys({ userId: ANA, device: store(), personal: null, server: async (...asked) => { const r = await call(...asked); await onItsWay; return r; } });
-    const two = createKeys({ userId: ANA, device: store(), personal: null, server: call });
-    const first = opened(await one.open({ create: true })).key;
-    // Something new to write down: another phone saved a code. The answer that says so takes its time to reach the first
-    // client, and the person starts over in the second meanwhile (a screen made again, another tab).
-    const other = w.device({ personal: null });
-    await other.open({ adopt: first.bytes });
-    await (await other.keys.newCode()).save();
-    let arrives = () => {};
-    onItsWay = new Promise((yes) => (arrives = yes));
-    const check = opened(await one.open({ create: true })).check;
-    const over = two.startOver();
-    await new Promise((yes) => setTimeout(yes, 20));
-    arrives();
-    await check;
-    const second = root(await over);
-    const r = opened(await two.open({ create: false }));
-    assert.deepEqual([root(r), olderHere(r)], [second, [hex(first.bytes)]], tabs ? "tabs" : "one object");
+    // Each tab has an object of its own over the page's store.
+    const tab = { read: () => local.read(), write: (text: string | null) => local.write(text) };
+    const store = (): DeviceStore => (how === "one object" ? local : how === "the platform's lock" ? { ...tab } : { ...tab, alone: (work) => mine.request("keys", work) });
+    await platform(locks, async () => {
+      let onItsWay: Promise<void> | null = null;
+      const one = createKeys({ userId: ANA, device: store(), personal: null, server: async (...asked) => { const r = await call(...asked); await onItsWay; return r; } });
+      const two = createKeys({ userId: ANA, device: store(), personal: null, server: call });
+      // The page's first start, with both tabs open: one key.
+      const [a, b] = await Promise.all([one.open({ create: true }), two.open({ create: true })]);
+      assert.equal(root(a), root(b), how);
+      const first = opened(a).key;
+      // Something new to write down: another phone saved a code. The answer that says so takes its time to reach the first
+      // client, and the person starts over in the second meanwhile (a screen made again, another tab).
+      const other = w.device({ personal: null });
+      await other.open({ adopt: first.bytes });
+      await (await other.keys.newCode()).save();
+      let arrives = () => {};
+      onItsWay = new Promise((yes) => (arrives = yes));
+      const check = opened(await one.open({ create: true })).check;
+      const over = two.startOver();
+      await new Promise((yes) => setTimeout(yes, 20));
+      arrives();
+      await check;
+      const second = root(await over);
+      const r = opened(await two.open({ create: false }));
+      assert.deepEqual([root(r), olderHere(r)], [second, [hex(first.bytes)]], how);
+    });
   }
+  assert.deepEqual([...locks.names.keys()], [`direct-keys/${await accountTag("default", ANA)}`], "one for the account, and only where nobody said another");
+});
+
+test("where the platform has no lock for its tabs, it has to be said who else opens the store", async () => {
+  const how = { userId: ANA, server: httpKeys({ url: "https://x" }), personal: null };
+  const store = { read: async () => null, write: async () => undefined };
+  await platform(undefined, async () => {
+    assert.throws(() => createKeys({ ...how, device: store }), /navigator\.locks/);
+    createKeys({ ...how, device: { ...store, alone: null } });
+    createKeys({ ...how, device: { ...store, alone: (work) => work() } });
+    createKeys({ ...how, device: memoryDevice() });
+  });
+  // The platform's own, where there are some (a browser, Node): two tabs, and one key.
+  if (!(globalThis.navigator as { locks?: unknown }).locks) return;
+  const w = world();
+  const local = memoryDevice();
+  const pause = () => new Promise((yes) => setTimeout(yes, Math.random() * 3));
+  const tab = () => createKeys({
+    userId: ANA, personal: null, device: { read: async () => { await pause(); return local.read(); }, write: async (text) => { await pause(); await local.write(text); } },
+    server: async (method, path, body) => { await pause(); const r = await w.send({ userId: ANA, signedInAt: T0 }, method, path, body); await pause(); return { status: r.status, body: await r.json() }; },
+  });
+  const keys = await Promise.all([tab(), tab(), tab()].map(async (t) => root(await t.open({ create: true }))));
+  assert.equal(new Set([...keys, root(await tab().open({ create: false }))]).size, 1);
 });
 
 // MARK: The power cut at every operation

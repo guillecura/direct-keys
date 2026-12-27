@@ -26,6 +26,7 @@ A key's id comes from its proof, so no request says which key it is about: the r
   "userId": "7d1f3c2e-…",
   "now": 1764700000000,
   "change": 4,
+  "marks": ["TsV0YjdlE1ybNShoQ6tl0g", "p2M7sKDK9wVlQeZH3kFh4A", "Zb1nDq5xk8cJm0R7uYw3tg", "w9QfGa2LrT4oXe6vHsU1Pg"],
   "key": {
     "keyId": "goFwQ4lS4E2rRZwppAaOog", "version": 4, "createdAt": 1764600000000, "since": 1764600000000, "endsAt": null,
     "copies": [
@@ -42,13 +43,16 @@ A key's id comes from its proof, so no request says which key it is about: the r
 first. There is no half and no seal in it. A device tells by the `keyId` whether the root key it holds is this one, and by
 `check`, the SHA-256 of half A's proof, whether the half in its cloud is that copy's, without asking for anything.
 
-`ended` are the copies it had and destroyed, by their ids, the last 64: replaced by others, or gone with their key. **A device
-takes a half out of its cloud only for one of these**, or when a copy it has just offered is refused. One the server says
-nothing of stays where it is: this may be another server, or one that went back in time, and that half the good one.
+`change` is how many changes there have been to the account's keys, and `marks` the names of the last 64, the newest at the
+end: each is 16 random bytes. **A device remembers the last one it saw. When it isn't there, and there haven't been more
+changes after it than names here, this isn't the server the device knew**: a backup was put in its place, or it is another. A count alone
+wouldn't tell, since others go on changing things on a backup until it has as many. The device goes on with the one it knew if
+that comes back, and takes this one for good after a week.
 
-`change` counts every change to any of the account's keys. **A device that has seen a higher one knows that the server went
-back in time** (a backup in its place): what it says is then older than what the device knows, but for what was made (`since`,
-`createdAt`) after the device last looked.
+`ended` are copies it had and destroyed, by their ids: the last 64, each from the day its wait would have been over if nobody
+had hurried it. **A device takes a half out of its cloud only for one of these**, or when a copy it has just offered is
+refused. One the server says nothing of stays where it is: this may be another server, or a backup, and that half the good
+one.
 
 A device compares `endsAt` with `now`, the server's clock, never with its own.
 
@@ -59,7 +63,8 @@ A device compares `endsAt` with `now`, the server's clock, never with its own.
 ```
 
 Up to eight of them in all, copies and codes together, of the account's key or of one given up. Each is answered in its
-place, and what doesn't exist, or was asked for with the wrong proof, is null:
+place, and what doesn't exist, was asked for with the wrong proof, or was handed over too many times this hour, is null
+(`429 rate_limited` when that last is all there was):
 
 ```json
 { "copies": [ { "id": "…", "half": "…", "sealed": "dk1.…" } ], "codes": [ { "id": "…", "sealed": null } ] }
@@ -147,7 +152,8 @@ what tells it from a copy nobody uses when there are too many. Answers `{}`.
 | 503 | `busy` | Too many changes at once: try again |
 
 What was refused for its proof or its session, or for the limit, is told to `audit` as `refused`, up to `misses` an hour and
-once more. Each key's changes are counted by themselves, by its proof: nobody uses up another's.
+once more. What is proven is counted by what proves it, each copy that is handed over and each key that is changed; and what
+proves nothing (a first key, a start over, a wrong proof) by the session, by when it began. So nobody uses up another's.
 
 ## CORS
 

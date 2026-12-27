@@ -28,11 +28,13 @@ changes, its table of what has been tried included. `docs/API.md` is the HTTP co
 - Format 1 never changes once a version is published: another format is `dk2`, beside it. The vectors only gain cases.
 - A change in one client goes in the three, with its case in the vectors or its test in each.
 - Whoever has a session alone never closes a way back: not by using up a limit, nor by destroying a key they can't prove
-  they hold. A limit is counted for who proves something, apart from who doesn't.
+  they hold. What is proven is counted by what proves it (a copy, a key), and what proves nothing by the session.
+- A device follows one server, by the names of its changes, and never by a count nor a date alone. What it did on another
+  isn't counted on while that one may come back.
 - A key in hand is handed over before anybody is asked: no network, session or cloud stands between a person and what is on
   their own phone.
-- Never write over a half, nor take one out of a cloud unless the server says that it destroyed its copy (`ended`), or has
-  just refused it: one it says nothing of may be the good one. A read that failed is never "there is none": not the
+- Never write over a half, nor take one out of a cloud unless the server says that it destroyed its copy (`ended`, a month
+  after it was replaced), or has just refused it: one it says nothing of may be the good one. A read that failed is never "there is none": not the
   server's, not the cloud's, not the device's.
 - A root key that was handed to the app leaves the device only by `forget()` and `erase()`. The calls of every client of one
   store wait for each other, so what one writes is what it read.

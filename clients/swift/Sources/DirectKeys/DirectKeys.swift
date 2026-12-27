@@ -86,7 +86,7 @@ public actor DirectKeys {
         let check = Task { try await self.asked(create: create, adopt: brought) }
         let seen = brought.map { local.with($0.id, $0.root) } ?? local
         return .open(OpenKey(key: mine, how: .here, checked: false, problem: nil, personal: cloud == nil ? .none : .unknown, personalProblem: nil,
-                             code: local.seen.map { $0.code != nil }, older: older(seen, nil, nil), check: check))
+                             code: local.codeHeard, older: older(seen, nil, nil), check: check))
     }
 
     /// The key from the recovery code, as typed. Throws `code_incomplete`, `code_symbol` or `code_typo` before asking
@@ -110,13 +110,15 @@ public actor DirectKeys {
     public func save(_ draft: RecoveryDraft) async throws {
         try await alone {
             for attempt in 1... {
-                let (_, _, key, root) = try await self.withRoot()
+                let (local, _, key, root) = try await self.withRoot()
                 let place = self.place(key.keyId, Format.newId(), key.version + 1)
                 let code = Server.Code(id: place.id, proof: Format.codeProof(draft.symbols, userId: self.userId, keyId: key.keyId, id: place.id).base64URL,
                                        sealed: try Format.seal(root, code: draft.symbols, at: place))
+                // Written down first: if no answer comes, the app says it couldn't, and nobody knows what the person keeps.
+                try self.save(local.on(key.keyId) { $0.asked = Array((($0.asked ?? []) + [place.id]).suffix(8)) })
                 do {
                     let status = try self.checked(try await self.server.set(Server.NewCode(proof: self.proof(root), version: place.version, code: code)).status)
-                    try self.save(try self.load().having(seen: status))
+                    try self.save(try self.load().onPaper(key.keyId, place.id, at: status.key?.code?.createdAt ?? status.now, status).following(status))
                     return
                 } catch let error as DirectKeysError where error.reason == "conflict" && attempt < Self.tries {
                     continue
@@ -132,14 +134,14 @@ public actor DirectKeys {
     /// refused (`no_code`), unless `withoutCode` says that it is known.
     public func rotate(everywhere: Bool = false, now: Bool = false, withoutCode: Bool = false) async throws {
         try await alone {
-            let (local, status, _, _) = try await self.withRoot()
-            if now, !withoutCode, !local.hasCode(status) { throw DirectKeysError("no_code") }
+            let (local, status, key, _) = try await self.withRoot()
+            if now, !withoutCode, !local.hasCode(key, status) { throw DirectKeysError("no_code") }
             let found = await self.halves(status)
             guard case .read(let matching, _, _, _, _) = found.seen else { throw DirectKeysError("personal_failed") }
             // A key given up goes before its time only for who has it, so for the ones here.
             let older = everywhere && now ? status.givenUp.compactMap { local.root($0.keyId) } : []
             let after = try await self.addCopy(local, status, Ending(copies: everywhere ? .all : .these(matching), now: now, drop: older.map(self.proof)))
-            try self.save(after.local.having(seen: after.status))
+            _ = try self.told(after.local, after.status)
             await self.clear(found, after.status)
         }
     }
@@ -150,7 +152,7 @@ public actor DirectKeys {
         let root = Format.random(Format.keyBytes)
         return try await opening(inHand: false, { l, s in
             let made = try await self.makeKey(l, s, root, brought: false, replaces: s.key?.keyId)
-            return try await self.ready(try self.save(made.local.having(seen: made.status)), made.status, .created)
+            return try await self.ready(made.local, made.status, .created)
         // If another device changes the key meanwhile, what it left is opened like any other: never given up in its turn.
         }, again: asIs)
     }
@@ -165,10 +167,10 @@ public actor DirectKeys {
             if let current = s.key, s.givenUp.contains(where: { $0.keyId == id }) {
                 // It comes back as it was, with its copies and its code.
                 let status = try self.checked(try await self.server.set(Server.NewKey(proof: self.proof(root), copy: nil, replaces: current.keyId)).status)
-                return try await self.ready(try self.save(l.using(id, root).having(seen: status)), status, was)
+                return try await self.ready(try self.save(l.using(id, root)), status, was)
             }
             let made = try await self.makeKey(l, s, root, brought: true, replaces: s.key?.keyId)
-            return try await self.ready(try self.save(made.local.having(seen: made.status)), made.status, was)
+            return try await self.ready(made.local, made.status, was)
         }, again: asIs)
     }
 
@@ -190,8 +192,9 @@ public actor DirectKeys {
     public func status() async throws -> Status { try await alone { try await self.look() } }
 
     /// Takes the key off this device (a sign-out), unless it would be the last to have one: only the account's key, with a
-    /// copy in use whose half is in this cloud or with its recovery code, can be had again. **Look at the answer**: it may
-    /// have done nothing. `evenIfLast` does it all the same.
+    /// copy in use whose half is in this cloud or with its recovery code, can be had again, and not by one made while the
+    /// server isn't the one this device knew (`behind`). **Look at the answer**: it may have done nothing. `evenIfLast` does
+    /// it all the same.
     public func forget(evenIfLast: Bool = false) async throws -> Forgotten {
         try await alone {
             let before = try self.load()
@@ -199,10 +202,16 @@ public actor DirectKeys {
                 let (local, status): Known
                 do { (local, status) = try await self.settle(before, try await self.look()) } catch is DirectKeysError { return .kept(last: []) }
                 let found = await self.halves(status)
-                // A way back that ends is no way back: neither a copy that waits to go, nor a key that was given up.
+                // A way back that ends is no way back: neither a copy that waits to go, nor a key that was given up. Nor is one
+                // made on a server that isn't the one this device knew: it goes with it if that one comes back.
+                let stays = { (madeAt: Int) in
+                    guard local.behind(status), let seen = local.seen else { return true }
+                    return madeAt <= seen.at && madeAt < seen.away ?? status.now
+                }
                 let again = { (id: String) in
                     guard let key = status.key, key.keyId == id else { return false }
-                    return local.hasCode(status) || key.copies.contains { copy in copy.endsAt == nil && found.fitting.contains { $0.id == copy.id } }
+                    if let code = key.code, local.hasCode(key, status), stays(code.createdAt) { return true }
+                    return key.copies.contains { copy in copy.endsAt == nil && stays(copy.createdAt) && found.fitting.contains { $0.id == copy.id } }
                 }
                 let lost = local.keys.filter { $0.unused != true && !again($0.id) }.map(\.id)
                 if !lost.isEmpty { return .kept(last: found.seen == .unreadable && lost == [status.key?.keyId] ? [] : lost) }
@@ -212,19 +221,23 @@ public actor DirectKeys {
         }
     }
 
-    /// After the account was deleted on the server: takes the key off this device, and every half under this account's
-    /// name out of this cloud (another server's too, if it has the same people and wasn't given a namespace of its own).
-    /// Throws `not_deleted`, with nothing done, while the server still has a key of the account's. A session that ended is
-    /// what a deletion leaves, so with one it goes ahead without asking: at a sign-out it is `forget()`, never this.
-    public func erase() async throws {
+    /// After the account was deleted: takes the key off this device, and every half under this account's name out of this
+    /// cloud (another server's too, if it has the same people and wasn't given a namespace of its own). At a sign-out it is
+    /// `forget()`, never this.
+    ///
+    /// `confirmed`: your server has answered that the account is deleted. Say true only then: a session that ended is also
+    /// what is left when a deletion didn't go through. When false, the only word that will do is this server's own, `gone`;
+    /// a session that ended is thrown (`unauthorized`). Either way it throws `not_deleted`, with nothing done, while the
+    /// server has a key of the account's.
+    public func erase(confirmed: Bool) async throws {
         try await alone {
             var status: Status?
             do {
                 status = try await self.look()
-            } catch let error as DirectKeysError where error.reason == "gone" || error.reason == "unauthorized" {
-                // The account is gone, or its session is: what a deletion leaves. Anything else isn't an answer, and waits.
+            } catch let error as DirectKeysError where error.reason == "gone" || (error.reason == "unauthorized" && confirmed) {
+                // `gone` is this server's own word. A session that ended isn't: a deletion that failed leaves one too.
             }
-            if status?.key != nil { throw DirectKeysError("not_deleted") }
+            if let status, status.key != nil || !confirmed { throw DirectKeysError("not_deleted") }
             try self.save(Local())
             guard let cloud = self.cloud else { return }
             let account = self.account
@@ -304,10 +317,11 @@ public actor DirectKeys {
     private nonisolated func proof(_ root: Data) -> String { Format.rootProof(root, userId: userId).base64URL }
     private nonisolated func proof(_ half: Format.Half) -> String { Format.halfProof(half.personal, userId: userId, keyId: half.keyId, id: half.id).base64URL }
 
-    /// What the server says, remembered when there is news. One that went back isn't, until this device changes something
-    /// there on purpose.
+    /// What the server says, remembered when there is news: the newest code of each key this device has, and how far it has
+    /// got.
     private func told(_ local: Local, _ status: Status) throws -> Local {
-        local.behind(status) || local.seen?.change == status.change || local.keys.isEmpty ? local : try save(local.having(seen: status))
+        let next = local.hearing(status).following(status)
+        return local.keys.isEmpty || next == local ? local : try save(next)
     }
 
     // MARK: The person's cloud
@@ -569,14 +583,14 @@ public actor DirectKeys {
         let here = local.keys.filter { key in key.id != local.current && key.unused != true && !there.contains { $0.keyId == key.id } }.reversed()
         return there.map { key in
             OlderKey(id: key.keyId, key: local.root(key.keyId).map { RootKey(id: key.keyId, root: $0) }, until: key.endsAt,
-                     half: found?.fitting.contains { $0.keyId == key.keyId } ?? false, code: key.code != nil)
+                     half: found?.fitting.contains { $0.keyId == key.keyId } ?? false, code: status.map { local.hasCode(key, $0) } ?? false)
         } + here.map { OlderKey(id: $0.id, key: RootKey(id: $0.id, root: $0.root), until: nil, half: false, code: false) }
     }
 
     private func locked(_ before: Local, _ status: Status, _ found: Found, _ why: LockedReason) throws -> Opened {
         let local = try told(before, status)
         return .locked(LockedKey(why: why, problem: local.behind(status) ? "behind" : nil, personalProblem: found.problem,
-                                 code: status.keys.contains { $0.code != nil }, older: older(local, status, found)))
+                                 code: status.keys.contains { local.hasCode($0, status) }, older: older(local, status, found)))
     }
 
     /// Says that the halves of the copies in use are here and good, once a day: or they would look like copies nobody uses.
@@ -622,7 +636,7 @@ public actor DirectKeys {
         guard let held = local.held else { throw DirectKeysError("no_key") }
         let behind = status.map(local.behind) ?? false
         return .open(OpenKey(key: held, how: how, checked: now != nil, problem: problem ?? (behind ? "behind" : nil), personal: personal, personalProblem: why,
-                             code: status.map(local.hasCode) ?? local.seen.map { $0.code != nil }, older: older(local, status, found), check: nil))
+                             code: status.flatMap { s in s.key.map { local.hasCode($0, s) } } ?? local.codeHeard, older: older(local, status, found), check: nil))
     }
 
     // MARK: Opening
@@ -655,6 +669,7 @@ public actor DirectKeys {
     private func decide(_ before: Local, _ status: Status, create: Bool, adopt: HeldKey?) async throws -> Opened {
         var local = before
         if let held = local.held, local.forgotten(status) {
+            local = try told(local, status)
             if let adopt, local.root(adopt.id) == nil { local = try save(local.with(adopt.id, adopt.root)) }
             return .open(OpenKey(key: held, how: .here, checked: false, problem: "behind", personal: cloud == nil ? .none : .unknown, personalProblem: nil,
                                  code: nil, older: older(local, status, nil), check: nil))
@@ -712,16 +727,16 @@ public actor DirectKeys {
 
     private func restore(symbols: String, _ before: Local, _ status: Status) async throws -> Opened {
         var local = before
-        let keys = status.keys.compactMap { key in key.code.map { (key: key, at: place(key.keyId, $0.id, $0.version)) } }.prefix(Self.maxAsked)
+        let keys = status.keys.compactMap { key in key.code.map { (key: key, at: place(key.keyId, $0.id, $0.version), made: $0.createdAt) } }.prefix(Self.maxAsked)
         guard !keys.isEmpty else { throw DirectKeysError("no_code") }
         let answer = try await server.release(Server.Release(
             copies: [], codes: keys.map { Server.Asked(id: $0.at.id, proof: Format.codeProof(symbols, userId: userId, keyId: $0.key.keyId, id: $0.at.id).base64URL) }))
         var opened: [String] = []
-        for (key, at) in keys {
+        for (key, at, made) in keys {
             guard let sealed = answer.codes.first(where: { $0.id == at.id })?.sealed, let root = Format.open(sealed, code: symbols, at: at),
                   Format.keyId(root, userId: userId) == key.keyId else { continue }
             opened.append(key.keyId)
-            local = local.with(key.keyId, root)
+            local = local.with(key.keyId, root).onPaper(key.keyId, at.id, at: made, status)
         }
         guard !opened.isEmpty else { throw DirectKeysError("code_wrong") }
         if let own = status.key?.keyId, opened.contains(own) {
@@ -789,8 +804,19 @@ extension RecoveryDraft: CustomStringConvertible, CustomDebugStringConvertible, 
 // MARK: What this device keeps
 
 struct HeldKey: Codable, Equatable {
+    /// A recovery code: when it was made (the server's clock), and the name of the server's last change when it was heard of.
+    struct Paper: Codable, Equatable {
+        let id: String
+        let at: Int
+        let mark: String
+    }
+
     let id: String
     let root: Data
+    /// The newest recovery code of it that this device has heard of.
+    var code: Paper?
+    /// Codes this device sent, and never heard whether they were taken: nobody knows if they are on the person's paper.
+    var asked: [String]?
     /// Made for a request the server never answered. It sealed nothing, and is kept in case that got there.
     var unused: Bool?
 }
@@ -831,20 +857,14 @@ enum Making: Codable, Equatable {
     case copy(CopyMaking)
 }
 
-/// What the server had said by `at`, its clock, the last time there was news: one that says less has gone back in time.
-struct Seen: Codable, Equatable {
-    let change: Int
-    let at: Int
-    let code: String?
-}
-
 struct Local: Codable, Equatable {
     var v = 1
     /// The account's key as this device last knew it; nil when the account moved to one it can't open.
     var current: String?
     var keys: [HeldKey] = []
     var making: Making?
-    var seen: Seen?
+    /// The last this device saw of the server it knows.
+    var seen: Rules.LastSeen?
 
     var held: RootKey? { keys.first { $0.id == current }.map { RootKey(id: $0.id, root: $0.root) } }
     func root(_ id: String) -> Data? { keys.first { $0.id == id }?.root }
@@ -867,28 +887,58 @@ struct Local: Codable, Equatable {
         return next
     }
 
-    func having(seen status: Status) -> Local {
+    /// The same, with that key changed.
+    func on(_ id: String, _ change: (inout HeldKey) -> Void) -> Local {
         var next = self
-        next.seen = Seen(change: status.change, at: status.now, code: status.key?.code?.id)
+        if let at = keys.firstIndex(where: { $0.id == id }) { change(&next.keys[at]) }
         return next
     }
 
-    /// The server says less than this device has seen it say: a backup took its place.
-    func behind(_ status: Status) -> Bool { seen.map { status.change < $0.change } ?? false }
+    /// The server doesn't go on from what this device saw: a backup took its place, or another server.
+    func behind(_ status: Status) -> Bool { !Rules.goesOn(seen, change: status.change, marks: status.marks) }
 
-    /// The key in use here is nowhere on the server, which went back and has had the one it shows since before: it was
-    /// given this one, and lost it. So the account's key is still this one, and nothing is done with a server that doesn't
-    /// know.
+    /// The key in use here is nowhere on the server, which has had the one it shows since before this device last looked: it
+    /// was given this one, and lost it. So the account's key is still this one, and nothing is done with a server that
+    /// doesn't know.
     func forgotten(_ status: Status) -> Bool {
-        guard behind(status), let seen, let held, let key = status.key else { return false }
+        guard let seen, let held, let key = status.key else { return false }
         return key.since <= seen.at && !status.keys.contains { $0.keyId == held.id }
     }
 
-    /// Whether the account's key has a recovery code, and it is the last one: a server that went back may show one that was
-    /// replaced.
-    func hasCode(_ status: Status) -> Bool {
-        guard let code = status.key?.code else { return false }
-        guard behind(status), let seen else { return true }
-        return code.id == seen.code || code.createdAt > seen.at
+    /// Whether the recovery code the server has of that key is one the person has on paper: the last this device has heard
+    /// of, or one that came after it, there or by the clock. A server that went back may show one that was replaced; and one
+    /// this device sent, and never heard whether it was taken, may have been thrown away.
+    func hasCode(_ key: Status.Key, _ status: Status) -> Bool {
+        guard let code = key.code else { return false }
+        guard let mine = keys.first(where: { $0.id == key.keyId }) else { return true }
+        if mine.asked?.contains(code.id) == true { return false }
+        guard let last = mine.code else { return true }
+        return code.id == last.id || status.marks.contains(last.mark) || code.createdAt > last.at
+    }
+
+    /// The same from what this device last heard, before anybody is asked.
+    var codeHeard: Bool? { keys.first { $0.id == current }?.code != nil ? true : seen == nil ? nil : false }
+
+    /// The person has this one: they saved it here, or just typed it.
+    func onPaper(_ key: String, _ id: String, at: Int, _ status: Status) -> Local {
+        on(key) { held in
+            held.code = HeldKey.Paper(id: id, at: at, mark: status.marks.last ?? "")
+            held.asked = held.asked?.filter { $0 != id }
+        }
+    }
+
+    /// With the newest code of each key this device has.
+    func hearing(_ status: Status) -> Local {
+        status.keys.reduce(self) { next, key in
+            guard let code = key.code, hasCode(key, status), keys.first(where: { $0.id == key.keyId })?.code?.id != code.id else { return next }
+            return next.onPaper(key.keyId, code.id, at: code.createdAt, status)
+        }
+    }
+
+    /// With how far the server has got.
+    func following(_ status: Status) -> Local {
+        var next = self
+        next.seen = Rules.follow(seen, now: status.now, change: status.change, marks: status.marks)
+        return next
     }
 }

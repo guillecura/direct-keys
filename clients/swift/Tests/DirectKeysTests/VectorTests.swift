@@ -137,6 +137,13 @@ final class VectorTests: XCTestCase {
         for c in try cases("strays") {
             XCTAssertEqual(Rules.strays(c["halves"] as! [String], copies: c["copies"] as! [String], ended: c["ended"] as! [String]), c["then"] as! [String], text(c, "name"))
         }
+        for c in try cases("follow") {
+            let seen = { (of: String) in (c[of] as? [String: Any]).map { Rules.LastSeen(change: $0["change"] as! Int, mark: $0["mark"] as! String, at: $0["at"] as! Int, away: $0["away"] as? Int) } }
+            let server = c["server"] as! [String: Any]
+            let (now, change, marks) = (server["now"] as! Int, server["change"] as! Int, server["marks"] as! [String])
+            XCTAssertEqual(Rules.goesOn(seen("seen"), change: change, marks: marks), c["goesOn"] as! Bool, text(c, "name"))
+            XCTAssertEqual(Rules.follow(seen("seen"), now: now, change: change, marks: marks), seen("then"), text(c, "name"))
+        }
         for c in try cases("underWay") { XCTAssertEqual(Rules.underWay(c["madeAt"] as! Int, now: c["now"] as! Int), c["then"] as! Bool) }
     }
 

@@ -1,7 +1,7 @@
 /**
  * What the server keeps of a person, and every way it changes, as plain functions from one record to the next: no
- * database, no request, no clock of their own. A record is one document, written whole or not at all (store.ts), so
- * there is no half-made change to find later.
+ * database, no request, no clock nor chance of their own. A record is one document, written whole or not at all
+ * (store.ts), so there is no half-made change to find later.
  *
  * What a record holds opens nothing: half B and the root key sealed by both halves (half A is in the person's cloud),
  * the root key sealed by the recovery code (which the person wrote down), and the SHA-256 of the proofs of holding
@@ -64,15 +64,22 @@ export interface StoredKey {
 
 export interface KeyRecord {
   v: 1;
-  /** Counts every change to any of the keys: a device that has seen a higher one knows that the server went back in time. */
+  /** How many changes there have been, to any of the keys. */
   change: number;
+  /**
+   * A random name for each change, the last 64: a device that finds here the last one it saw knows that this record goes
+   * on from there. One restored from a backup, or another server's, hasn't got it, however many changes it counts.
+   */
+  marks: string[];
   /** The account's key (`endsAt` null), and those given up that still wait. */
   keys: StoredKey[];
   /**
    * The copies that were destroyed, by their ids, the last 64: a device clears the halves of these out of its cloud, and
-   * no other's. One that isn't here nor among the keys is one this server never had, or forgot.
+   * no other's. One that isn't here nor among the keys is one this server never had, or forgot. It is told from `at` on,
+   * when the copy's wait would have been over if nobody had hurried it: alone a half opens nothing, and until then a
+   * backup that has the copy may still be put in this one's place.
    */
-  ended: string[];
+  ended: { id: string; at: number }[];
   /** The account was deleted: nothing of it is left, and for a day nothing is taken from a session from before (a token still alive). */
   deletedAt: number | null;
 }
@@ -82,6 +89,8 @@ export type NewCode = Pick<StoredCode, "id" | "check" | "sealed">;
 
 export interface Terms {
   now: number;
+  /** The change's name. */
+  mark: string;
   /** How long a copy that was replaced, or a key given up, can still be restored. */
   graceMs: number;
   /** Copies in use at once. */
@@ -106,23 +115,30 @@ export type Refusal =
 export type Change = { ok: true; record: KeyRecord | null } | { ok: false; reason: Refusal };
 
 const MAX_GIVEN_UP = 5;
-const MAX_ENDED = 64;
+/** How many changes a record has the names of, and how many destroyed copies the ids. */
+export const REMEMBERED = 64;
 const DAY = 86_400_000;
 /** How long a deleted account's record says so: longer than any access token of its sessions lasts. */
 export const GONE_MS = DAY;
 
-export const emptyRecord = (change = 0): KeyRecord => ({ v: 1, change, keys: [], ended: [], deletedAt: null });
+export const emptyRecord = (): KeyRecord => ({ v: 1, change: 0, marks: [], keys: [], ended: [], deletedAt: null });
 export const currentKey = (r: KeyRecord): StoredKey | null => r.keys.find((k) => k.endsAt === null) ?? null;
 
 const refuse = (reason: Refusal): Change => ({ ok: false, reason });
 const done: Change = { ok: true, record: null };
-const copyIds = (keys: StoredKey[]) => keys.flatMap((k) => k.copies.map((c) => c.id));
-/** The record with these keys. A copy that was there and isn't any more was destroyed, however it went, and is remembered as such. */
-function keeping(r: KeyRecord, keys: StoredKey[]): KeyRecord {
-  const left = copyIds(keys);
-  return { ...r, keys, ended: [...r.ended, ...copyIds(r.keys).filter((id) => !left.includes(id))].slice(-MAX_ENDED) };
+/**
+ * The record with these keys. A copy that was there and isn't any more was destroyed, however it went, and is remembered as
+ * such; one that wasn't waiting to go is told of from `until` on.
+ */
+function keeping(r: KeyRecord, keys: StoredKey[], until: number): KeyRecord {
+  const left = new Set(keys.flatMap((k) => k.copies.map((c) => c.id)));
+  const gone = r.keys.flatMap((k) => k.copies.filter((c) => !left.has(c.id)).map((c) => ({ id: c.id, at: Math.min(c.endsAt ?? until, k.endsAt ?? until) })));
+  return { ...r, keys, ended: [...r.ended, ...gone].slice(-REMEMBERED) };
 }
-const changed = (r: KeyRecord, keys: StoredKey[]): Change => ({ ok: true, record: { ...keeping(r, keys), change: r.change + 1 } });
+const named = (r: KeyRecord, mark: string) => [...r.marks, mark].slice(-REMEMBERED);
+const changed = (r: KeyRecord, keys: StoredKey[], t: Terms): Change => ({
+  ok: true, record: { ...keeping(r, keys, t.now + t.graceMs), change: r.change + 1, marks: named(r, t.mark) },
+});
 const past = (endsAt: number | null, now: number) => endsAt !== null && endsAt <= now;
 
 /** The check a proof gives compared with the one kept, in time that says nothing. */
@@ -133,7 +149,7 @@ export function sameCheck(a: string, b: string): boolean {
 
 /** The record without what is past its end: a copy or a key whose time came is never handed over again. */
 export function swept(r: KeyRecord, now: number): KeyRecord {
-  return keeping(r, r.keys.filter((k) => !past(k.endsAt, now)).map((k) => ({ ...k, copies: k.copies.filter((c) => !past(c.endsAt, now)) })));
+  return keeping(r, r.keys.filter((k) => !past(k.endsAt, now)).map((k) => ({ ...k, copies: k.copies.filter((c) => !past(c.endsAt, now)) })), now);
 }
 
 /** When something in the record is next to go; null when nothing is. */
@@ -187,7 +203,7 @@ export function setKey(r: KeyRecord, k: { keyId: string; copy: NewCopy | null; c
   if (back) {
     // It comes back as it was; a copy or a code for it is a change of its own, after.
     if (k.copy || k.code) return refuse("conflict");
-    return changed(r, [{ ...back, since: t.now, endsAt: null }, ...givenUp, ...others.filter((x) => x !== back)]);
+    return changed(r, [{ ...back, since: t.now, endsAt: null }, ...givenUp, ...others.filter((x) => x !== back)], t);
   }
   const kept = room([...givenUp, ...others]);
   if (!kept) return refuse("too_many_keys");
@@ -201,7 +217,7 @@ export function setKey(r: KeyRecord, k: { keyId: string; copy: NewCopy | null; c
     copies: k.copy ? [newCopy(k.copy, 1, t.now)] : [],
     code: k.code ? { ...k.code, version: 1, createdAt: t.now } : null,
   };
-  return changed(r, [key, ...kept]);
+  return changed(r, [key, ...kept], t);
 }
 
 /** The key a change is about: the account's, when the proof shown is its root key's. */
@@ -250,17 +266,17 @@ export function changeCopies(r: KeyRecord, c: CopiesChange, t: Terms): Change {
   } else if (!key.code && !copies.some(inUse)) {
     return refuse("last_way");
   }
-  return changed(r, withKey(r, { ...key, version: c.version, copies }).filter((k) => k.endsAt === null || !c.drop.includes(k.keyId)));
+  return changed(r, withKey(r, { ...key, version: c.version, copies }).filter((k) => k.endsAt === null || !c.drop.includes(k.keyId)), t);
 }
 
 /** A new recovery code in place of the one there was, which stops working at once. */
-export function changeCode(r: KeyRecord, c: { keyId: string; version: number; code: NewCode }, t: Pick<Terms, "now">): Change {
+export function changeCode(r: KeyRecord, c: { keyId: string; version: number; code: NewCode }, t: Terms): Change {
   const found = changing(r, c.keyId);
   if ("reason" in found) return refuse(found.reason);
   const { key } = found;
   if (key.code?.id === c.code.id) return key.code.sealed === c.code.sealed && sameCheck(key.code.check, c.code.check) ? done : refuse("conflict");
   if (c.version !== key.version + 1) return refuse("conflict");
-  return changed(r, withKey(r, { ...key, version: c.version, code: { ...c.code, version: c.version, createdAt: t.now } }));
+  return changed(r, withKey(r, { ...key, version: c.version, code: { ...c.code, version: c.version, createdAt: t.now } }), t);
 }
 
 /** What a device asks for: a copy or a code by its id, with the check of the proof that it holds the other part. */
@@ -276,11 +292,11 @@ export interface Matched {
   keyId: string | null;
 }
 
-/** The copies and codes asked for, each only if its proof is right; null in the place of every other. */
-export function matching(r: KeyRecord, asked: { copies: readonly Asked[]; codes: readonly Asked[] }): Matched {
+/** The copies and codes asked for, each only if its proof is right, and none in `except`; null in the place of every other. */
+export function matching(r: KeyRecord, asked: { copies: readonly Asked[]; codes: readonly Asked[] }, except: ReadonlySet<string> = new Set()): Matched {
   const held = r.keys.flatMap((k) => k.copies.map((c) => ({ c, keyId: k.keyId })));
   const codes = r.keys.flatMap((k) => (k.code ? [{ c: k.code, keyId: k.keyId }] : []));
-  const find = <T extends Asked>(list: { c: T; keyId: string }[], a: Asked) => list.find(({ c }) => c.id === a.id && sameCheck(c.check, a.check)) ?? null;
+  const find = <T extends Asked>(list: { c: T; keyId: string }[], a: Asked) => list.find(({ c }) => c.id === a.id && !except.has(c.id) && sameCheck(c.check, a.check)) ?? null;
   const found = { copies: asked.copies.map((a) => find(held, a)), codes: asked.codes.map((a) => find(codes, a)) };
   return {
     copies: found.copies.map((x) => x?.c ?? null),
@@ -305,7 +321,7 @@ export function markUsed(r: KeyRecord, a: Asked, now: number): Change {
 }
 
 /** The account is deleted: every half B, seal and code gone, and a note that it was, for a day. */
-export const deleted = (r: KeyRecord, now: number): KeyRecord => ({ ...emptyRecord(r.change + 1), deletedAt: now });
+export const deleted = (r: KeyRecord, t: Pick<Terms, "now" | "mark">): KeyRecord => ({ ...emptyRecord(), change: r.change + 1, marks: named(r, t.mark), deletedAt: t.now });
 
 /** A record read back from a database. Throws for one this version can't read: it is never taken as "no key". */
 export function parseRecord(text: string): KeyRecord {
@@ -315,6 +331,6 @@ export function parseRecord(text: string): KeyRecord {
   } catch {
     // Thrown below, without the parser's own message: it may quote what it was reading, and that has half B.
   }
-  if (r?.v !== 1 || !Array.isArray(r.keys) || !Array.isArray(r.ended) || !Number.isSafeInteger(r.change)) throw new Error("a direct-keys record this version can't read");
+  if (r?.v !== 1 || !Array.isArray(r.keys) || !Array.isArray(r.marks) || !Array.isArray(r.ended) || !Number.isSafeInteger(r.change)) throw new Error("a direct-keys record this version can't read");
   return r;
 }

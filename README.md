@@ -63,9 +63,10 @@ root key: 32 random bytes, made on the phone. The app's keys come from it.
 - **Your server is told before it happens** (`audit`), so the app can write to the person: "your key was opened on a new phone".
 - **A phone that has the key waits for nobody.** `open()` hands it over at once, with no network, a session that ended or a cloud that hangs, and asks meanwhile.
 - **Every copy is added beside the others, never over one.** A half may be the only one left: a wrong half, a damaged one or one from another cloud account is told apart, left where it is, and a phone that has the key puts a good one beside it. A copy that was replaced can still be opened for 30 days, because nobody can know whether the new half has reached the cloud yet.
-- **It survives stopping anywhere.** What a phone is about to do is written down before it starts, so one that dies halfway goes on with the same thing. The tests cut the power at every read and write of each call that changes something, make each call over every mix of what a phone has, its app brings, the server says and the cloud holds (3,333 cases, and the three clients answer alike in all), and run hundreds of histories at random, with answers lost, requests that arrive late and backups put in the server's place.
+- **It survives stopping anywhere.** What a phone is about to do is written down before it starts, so one that dies halfway goes on with the same thing. The tests cut the power at every read and write of each call that changes something, make each call over every mix of what a phone has and remembers, its app brings, the server says and the cloud holds (4,101 cases, and the three clients answer alike in all), and run hundreds of histories at random, with answers lost, requests that arrive late and backups put in the server's place.
 - **Two phones at once** never undo each other: each change names the version it makes, and the one that comes second looks again.
-- **A server put back from a backup** is noticed by a phone that has seen it say more: it keeps the key in use and tells the app (`behind`). And a half leaves the cloud only when the server says that it destroyed its copy, or has just refused it: never for being one it doesn't know.
+- **A server put back from a backup, or another in its place,** is noticed by a phone that knew it: each change there has a name, a random one, and the last one the phone saw isn't among them. It keeps the key in use and tells the app (`behind`).
+- **A half leaves the cloud** only when the server says that its copy was replaced a month ago and destroyed, or has just refused it: never for being one the server doesn't know.
 
 The person's cloud and the phone's are not the same everywhere, so one account may have several copies, each with its own halves: an iPhone's in iCloud, a Huawei's in HUAWEI Drive. They all seal the same root key.
 
@@ -165,7 +166,7 @@ setInterval(() => void server.prune(), 60 * 60 * 1000).unref();   // destroys wh
 | `freshMs` | How long after signing in half B may be handed over (5 minutes). |
 | `graceMs` | How long a copy that was replaced, or a key given up, can still be opened (30 days). `Infinity` is a hundred years. |
 | `maxCopies` | Copies in use at once, one for each cloud of the person's (10). One more makes the one used longest ago wait to go; a phone that opens the app says once a day that it uses its own. |
-| `limits` | Per person and hour: `releases` (10), `misses` (20, proofs that match nothing), `changes` (60, counted for each key by itself). |
+| `limits` | Per hour: `releases` (10, for each copy by itself), `changes` (60, for each key by itself; for a start over, which proves none, for each session) and `misses` (20, proofs that match nothing, for each session). Whoever has another session uses up nothing of the person's. |
 | `basePath`, `origins` | Where it answers (`/keys`); the browser origins allowed to call it. |
 | `observe(event)` | Failures worth a look: the store, `authorize` or `audit` throwing, a `signedInAt` in seconds, a record that can't be read. |
 
@@ -206,7 +207,7 @@ An event never carries a half, a seal or a proof.
 
 ### Deleting an account
 
-`await server.deleteUser(userId)`, once the account is gone, destroys half B, the seals and the hashes: the half left in the person's cloud opens nothing. For a day after, nothing is taken from a session that began before it, because a phone whose token outlived the account would put its key back; it hears `gone`. Then the phone that asked for the deletion calls `keys.erase()`, which clears its own copy and the halves in the cloud, and refuses (`not_deleted`) while the server still has a key of the account's. A session that ended is what a deletion leaves, so with one it goes ahead without asking: at a sign-out it is `forget()`, never this. A cloud that nobody cleared keeps a half that opens nothing: if the same user id ever signs up again, the first phone says `lost`, and the person starts over.
+`await server.deleteUser(userId)`, once the account is gone, destroys half B, the seals and the hashes: the half left in the person's cloud opens nothing. For a day after, nothing is taken from a session that began before it, because a phone whose token outlived the account would put its key back; it hears `gone`. Then the phone that asked for the deletion clears its own copy and the halves in the cloud: `keys.erase(confirmed: true)`, **only once your server has answered that the account is deleted**. A session that ended isn't that answer: it is also what is left when the deletion didn't go through, and the account would be alive with its key gone. Without your word (`confirmed: false`) it goes ahead only if this server says it, `gone`; and never while the server still has a key of the account's (`not_deleted`). When nobody can be asked it throws, with nothing done: call it again later. At a sign-out it is `forget()`, never this. A cloud that nobody cleared keeps a half that opens nothing: if the same user id ever signs up again, the first phone says `lost`, and the person starts over.
 
 On Postgres a trigger makes sure of it, however the account goes. It can be there before direct-keys has made its tables; with a `tablePrefix`, put it in the name:
 
@@ -346,7 +347,7 @@ Account Kit comes with it at 6.11.0.300, from May 2023, on purpose: the next ver
 
 ### The web
 
-A browser has no cloud of the person's for a page to keep a half in, so a web app opens the key with the recovery code. `direct-keys/client` is the same client in TypeScript; where the key stays between visits is yours to give, two functions, and a lock that all the page's tabs share:
+A browser has no cloud of the person's for a page to keep a half in, so a web app opens the key with the recovery code. `direct-keys/client` is the same client in TypeScript; where the key stays between visits is yours to give, two functions:
 
 ```ts
 import { createKeys, httpKeys, type DeviceStore } from "direct-keys/client";
@@ -354,11 +355,12 @@ import { createKeys, httpKeys, type DeviceStore } from "direct-keys/client";
 const device: DeviceStore = {
   read: () => db.get("keys", userId),                                  // your IndexedDB
   write: (text) => db.put("keys", text, userId),
-  alone: (work) => navigator.locks.request(`keys ${userId}`, work),    // or two tabs write over each other's key
 };
 const keys = createKeys({ userId, server: httpKeys({ url: "https://api.example.com/keys", headers }), device, personal: null });
 const r = await keys.restore(typedCode);
 ```
+
+The page's tabs take turns with it by themselves (`navigator.locks`), or two at once would write over each other's key. A platform without those locks (React Native, a page that isn't on https, an old browser) says so at once: give the store a lock of yours, `alone`, or `alone: null` when nothing else opens it.
 
 And [what was said above](#what-it-protects-from-and-what-it-doesnt) of pages: this one comes from the server.
 
@@ -376,7 +378,9 @@ It takes one thing, **`create`: whether a first key may be made**. Say false whe
 
 **When the key was on this phone, that answer comes at once, before anybody is asked** (`checked` false), and brings a second one, `check`: the same call's, once the server and the cloud have spoken. Handle it like the first: it is what says that the account went on to another key, or that there is no recovery code. It goes on by itself if you don't wait for it, and the next start knows. When the server can't say anything, `check` is `open` again, with `problem`: `offline`, `unauthorized` (sign in again; the key works meanwhile), or `behind`.
 
-**`behind`: the server says less than this phone has seen it say.** A backup was put in its place. The key in use stays in use here, and `code` is false when the code the server has isn't the last one. If the right data comes back, that was all. If the backup is there to stay, and `checked` is false, it doesn't know this key: `takeBack(key)` makes it the account's again.
+**`behind`: the server isn't where this phone left it.** A backup was put in its place, or it is another. Tell whoever runs it. The key in use stays in use here, and `code` is false when the code the server has isn't the last one this phone heard of. If the right data comes back, the phone goes on with it, and says what it hasn't got: a recovery code saved meanwhile isn't there, so `code` is false and the app offers another; a sign-out (`forget()`) doesn't count on one either. If the backup is there to stay, the phone takes it for good after a week; and while `checked` is false it doesn't know this key: `takeBack(key)` makes it the account's again.
+
+**`code` is about the paper, as far as this phone knows.** It is false too when the phone sent a code and never heard whether it was saved: the app was told that it couldn't, and nobody knows what the person kept.
 
 | Why it is `locked` | |
 | --- | --- |
@@ -386,7 +390,7 @@ It takes one thing, **`create`: whether a first key may be made**. Say false whe
 | `damaged-half` | It has one that was cut short or altered, or couldn't be read |
 | `no-store` | There is no such cloud here, or it can't be read now: `personalProblem` says why |
 | `mismatch` | Both halves are here and the seal doesn't open: something on the server was changed. Look into it |
-| `lost` | The server says that the account has no key, and this cloud has a half of one: the server lost it, it is another server, or a phone never finished making the first. A phone that has the key puts it back by itself. Start over only if there is none |
+| `lost` | The server says that the account has no key, and this cloud has a half of one: the server lost it, it is another server, or a phone never finished making the first. A phone that has the key puts it back by itself. Start over only if there is none. For an account that has no data yet there is nothing to lose: start over, and don't alarm anybody |
 
 **Every answer brings `older`**: the account's other keys, the last one given up first. Each says whether this phone has it (`key`), until when the server can still bring it back (`until`), and with what: a half in this cloud (`openOlder()`), or its recovery code. Show it: after that date it is gone for good. Keep `key.id` beside what the key seals, and it says which one opens what; the id comes from the key, so it is the same on every phone.
 
@@ -415,7 +419,7 @@ Offer it to everybody. Nothing can tell your app whether a person's cloud backup
 ## Rotating, starting over, going back
 
 - `rotate()` makes new halves for the same key: nothing the app sealed changes. The old pair opens it for 30 more days. One that fails isn't finished later behind your back: ask again.
-- `rotate(everywhere: true, now: true)` is for a cloud that was broken into. Every other copy is destroyed at once, whichever cloud its half is in, and so is what the server keeps of the older keys this phone has; what is left is the copy just made and the code. The new half may not have left the phone yet, so without a recovery code it is refused (`no_code`), unless you say that you know (`withoutCode`). The person's other phones put their own again when they next open the app. The person should take their cloud account back first.
+- `rotate(everywhere: true, now: true)` is for a cloud that was broken into. Every other copy is destroyed at once, whichever cloud its half is in, and so is what the server keeps of the older keys this phone has; what is left is the copy just made and the code. (The old halves open nothing any more, and stay in the cloud for a month: if a backup from before is put in the server's place, they still do there.) The new half may not have left the phone yet, so without a recovery code it is refused (`no_code`), unless you say that you know (`withoutCode`). The person's other phones put their own again when they next open the app. The person should take their cloud account back first.
 - `startOver()` is for when there is no phone, no half and no code left: a new key takes the place of the account's. What the first one sealed stays sealed, so ask before. It needs a recent sign-in, and the server keeps the earlier key for 30 days. Up to five of them: past that, the one that was the account's for the shortest time goes first, if it was for less than a day, and never the oldest; when none can go, starting over is refused (`too_many_keys`).
 - `takeBack(key)` goes back: it makes a key this phone has the account's again, then or later, and gives up the one in its place. The key is one of `older`; when its half or its code is what there is, `openOlder()` or `restore(code)` open it first. If it was somebody else who started over, the person takes their account back first, and signs every other session out: whoever still has one can start over again.
 - `forget()` takes the key off the phone at a sign-out, unless this phone is the last to have one. **Look at its answer**: it may have done nothing, and it names the keys that would be lost. A key given up counts as lost: the server only has it for a while.
@@ -434,12 +438,12 @@ If the account has another key, the app's own comes back in `older`, and stays o
 
 | Part | |
 | --- | --- |
-| Server, format, TypeScript client | 152 tests on Node 24, and on Deno 2.9 all but seven (the examples', the command line's and the version's): memory and Postgres (PGlite), the attacks, the ways back, the 3,333 cases [said above](#how-it-works), a power cut at each operation, 450 histories at random. `node:crypto` opens the vectors. The built package went through one whole flow on Bun 1.3, over HTTP. Not run on Workers, nor on a real Supabase project |
-| Swift | 37 tests on a Mac: the vectors, and the client against the real server, where it answers as the TypeScript one does in the 3,333 cases. The iCloud Keychain takes a signed app, so no half has reached a second device yet |
-| Android | The three modules compile, and 54 tests pass on a computer's JVM: the vectors, the client against the real server (the 3,333 cases too), the store over a Keystore made up to fail, and each cloud's adapter without its service. An app with the three, minified by R8, builds. Nothing has run on a phone: the tests of the real Android Keystore are written ([`src/androidTest`](clients/android/src/androidTest)) and wait for one |
+| Server, format, TypeScript client | 165 tests on Node 24, and on Deno 2.9 all but seven (the examples', the command line's and the version's): memory and Postgres (PGlite), the attacks, the ways back, the 4,101 cases [said above](#how-it-works), a power cut at each operation, 750 histories at random. `node:crypto` opens the vectors. The built package went through one whole flow on Bun 1.3, over HTTP. Not run on Workers, nor on a real Supabase project |
+| Swift | 39 tests on a Mac: the vectors, and the client against the real server, where it answers as the TypeScript one does in the 4,101 cases. The iCloud Keychain takes a signed app, so no half has reached a second device yet |
+| Android | The three modules compile, and 56 tests pass on a computer's JVM: the vectors, the client against the real server (the 4,101 cases too), the store over a Keystore made up to fail, and each cloud's adapter without its service. An app with the three, minified by R8, builds. Nothing has run on a phone: the tests of the real Android Keystore are written ([`src/androidTest`](clients/android/src/androidTest)) and wait for one |
 | Block Store | Compiled against Google's library. Not tried on a phone |
 | HUAWEI Drive | Compiled against Huawei's libraries. Not tried on a phone |
-| An independent reading | One, by another agent, with a script for each thing it found; each is now a test, most of them in [test/ways-back.test.ts](test/ways-back.test.ts) |
+| An independent reading | Two, by another agent, with a script for each thing it found; each is now a test, most of them in [test/ways-back.test.ts](test/ways-back.test.ts) |
 | A cryptographer's review | Not done. [Where to look first](docs/FORMAT.md#for-whoever-reviews-this) |
 
 ## With an AI agent
