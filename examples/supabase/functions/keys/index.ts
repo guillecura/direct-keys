@@ -2,7 +2,8 @@
 // itself, and pg_cron calls /functions/v1/keys/prune with the cron secret, which is no JWT).
 //
 // The apps' address is https://<project-ref>.supabase.co/functions/v1/keys. The tables go in the project's own Postgres
-// (keys_records, keys_limits), with row level security on and no policies: the Data API can't reach them.
+// (keys_records, keys_limits), with row level security on and no policies: the Data API can't reach them. The table that
+// `audit` writes in is in ../../migrations.
 import postgres from "npm:postgres@3";
 import { createKeyServer, type Session } from "npm:direct-keys@0.1.0";
 import { postgresJsStore } from "npm:direct-keys@0.1.0/postgres";
@@ -13,9 +14,10 @@ const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false });
 const server = createKeyServer({
   store: postgresJsStore(sql),
   authorize: session,
-  // Waited for before a key is handed over: a row here, and the message to the person from whatever reads the table.
+  // Waited for before a key is handed over, or another put in its place: a row here, and the message to the person from
+  // whatever reads the table.
   audit: async (event) => {
-    await sql`insert into public.key_events (user_id, type, detail) values (${event.userId}, ${event.type}, ${JSON.stringify(event)})`;
+    await sql`insert into public.key_events (user_id, type, detail) values (${event.userId}, ${event.type}, ${sql.json({ ...event })})`;
   },
   observe: (event) => console.error("keys", JSON.stringify(event)),
 });
@@ -37,13 +39,16 @@ async function session(req: Request): Promise<Session | null> {
   const res = await fetch(`${Deno.env.get("SUPABASE_URL")}/auth/v1/user`, { headers: { authorization, apikey: Deno.env.get("SUPABASE_ANON_KEY")! } });
   if (!res.ok) {
     await res.body?.cancel();
-    return null;
+    if (res.status === 401 || res.status === 403) return null;
+    // Too many requests, or Auth down: it couldn't be asked, which isn't "nobody". Thrown, so the phones go on with the
+    // key they have.
+    throw new Error(`Supabase Auth answered ${res.status}`);
   }
-  const { id } = (await res.json()) as { id?: string };
-  if (!id) return null;
-  // `amr` says how this session signed in and when, in seconds. Never the token's `iat`: a refreshed token has a new
-  // one, and nobody signed in. (See on your project that a refresh leaves `amr` as it was.)
-  const claims = JSON.parse(atob(authorization.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/"))) as { amr?: { timestamp?: number }[] };
-  const signedIn = (claims.amr ?? []).map((m) => m.timestamp ?? 0);
-  return { userId: id, signedInAt: signedIn.length ? Math.max(...signedIn) * 1000 : null };
+  const { id } = (await res.json()) as { id: string };
+  // When this session began, which is when the person signed in. Never the token's `iat`: a refreshed token has a new
+  // one, and nobody signed in. Nor its `amr`: whoever has an old session can add a second factor of their own to it, and
+  // that counts as of now.
+  const claims = JSON.parse(atob(authorization.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/"))) as { session_id?: string };
+  const [row] = await sql`select created_at from auth.sessions where id = ${claims.session_id ?? null} and user_id = ${id}`;
+  return row ? { userId: id, signedInAt: row.created_at as Date } : null;
 }

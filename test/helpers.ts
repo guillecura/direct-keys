@@ -94,6 +94,11 @@ export function world(o: Partial<KeyServerOptions> & { store?: KeyStore } = {}) 
     });
     return {
       keys, session, local, personal,
+      /** `open()`, and all it ends up saying: with the key on the device, what the server and the cloud say once it was handed over. */
+      open: async (how: { create?: boolean; adopt?: Uint8Array } = {}): Promise<Opened> => {
+        const r = await keys.open({ create: true, ...how });
+        return r.state === "open" && r.check ? r.check : r;
+      },
       signIn: () => void (session.signedInAt = clock.now),
       /** Operations so far: how many places the power can be cut at. */
       get count() {
@@ -116,3 +121,5 @@ export function opened(r: Opened): Extract<Opened, { state: "open" }> {
 export const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 /** The root key an `open()` gave, as text to compare. */
 export const root = (r: Opened) => hex(opened(r).key.bytes);
+/** The older keys that are on the device, as text too. */
+export const olderHere = (r: Opened) => r.older.flatMap((k) => (k.key ? [hex(k.key.bytes)] : []));

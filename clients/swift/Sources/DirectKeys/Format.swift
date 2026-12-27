@@ -9,7 +9,7 @@ import Foundation
 enum Format {
     /// The root key, each half, a proof and a check: 32 bytes.
     static let keyBytes = 32
-    /// A key's id and a copy's: 16 random bytes, 22 characters of base64url.
+    /// An id: 16 bytes, 22 characters of base64url. A copy's and a code's are random; a key's comes from the key (`keyId`).
     static let idBytes = 16
     /// A nonce, the sealed key and its tag.
     static let sealedBytes = 12 + 32 + 16
@@ -127,11 +127,13 @@ enum Format {
         hkdf(Data(symbols.utf8), info: context("proof/code", [userId, keyId, id]))
     }
 
-    static func rootProof(_ root: Data, userId: String, keyId: String) -> Data {
-        hkdf(root, info: context("proof/root", [userId, keyId]))
-    }
+    static func rootProof(_ root: Data, userId: String) -> Data { hkdf(root, info: context("proof/root", [userId])) }
 
     static func check(_ proof: Data) -> String { sha256(proof).base64URL }
+
+    /// A key's id: the first 16 bytes of its proof's SHA-256. It comes from the key and nobody chooses it, so the same key
+    /// is never there under two ids, nor two keys under one.
+    static func keyId(_ root: Data, userId: String) -> String { sha256(rootProof(root, userId: userId)).prefix(idBytes).base64URL }
 
     // MARK: The app's own keys, and the person's cloud
 
@@ -182,6 +184,19 @@ enum Format {
             return Int(text)
         }
     }
+}
+
+extension Format.Half: Discreet { var shown: String { "Half(id: \(id))" } }
+
+/// Shows in a log, a crash report or the debugger what it is, and nothing of what it holds: a key, or half of one.
+protocol Discreet: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    var shown: String { get }
+}
+
+extension Discreet {
+    var description: String { shown }
+    var debugDescription: String { shown }
+    var customMirror: Mirror { Mirror(self, children: EmptyCollection<Mirror.Child>()) }
 }
 
 extension Data {

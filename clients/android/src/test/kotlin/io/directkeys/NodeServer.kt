@@ -37,11 +37,11 @@ internal object NodeServer {
             return address!!
         }
 
-    /** `/test/…`: the server's clock, an account deleted, an answer lost. */
-    fun control(path: String) {
+    /** `/test/…`: the server's clock, an account deleted, an answer lost or late, the record of another day. What it answers. */
+    fun control(path: String): String {
         val connection = URL(url.removeSuffix("/keys") + "/test/$path").openConnection() as HttpURLConnection
         connection.requestMethod = "POST"
         check(connection.responseCode == 200)
-        connection.disconnect()
+        return connection.inputStream.bufferedReader().use { it.readText() }
     }
 }

@@ -86,9 +86,10 @@ class VectorsTest {
 
     @Test fun theRootKeysProofTheAppsKeysAndTheAccountsName() {
         val c = file.getJSONObject("root")
-        val proof = Format.rootProof(c.bytes("root"), c.getString("userId"), c.getString("keyId"))
-        assertEquals(c.getString("rootProof"), proof.base64Url())
-        assertEquals(c.getString("rootCheck"), Format.check(proof))
+        assertEquals(c.getString("rootProof"), Format.rootProof(c.bytes("root"), c.getString("userId")).base64Url())
+        for (at in listOf(c) + c.getJSONArray("others").objects() + cases("copies") + cases("codes")) {
+            assertEquals("a key's id comes from the key", at.getString("keyId"), Format.keyId(c.bytes("root"), at.getString("userId")))
+        }
         for (k in c.getJSONArray("appKeys").objects()) assertArrayEquals(k.bytes("key"), RootKey("id", c.bytes("root")).derive(k.getString("name")))
         for (a in cases("accounts")) assertEquals(a.getString("tag"), Format.accountTag(a.getString("namespace"), a.getString("userId")))
     }
@@ -103,7 +104,7 @@ class VectorsTest {
         fun halves(o: JSONObject): Rules.Halves = when (o.getString("state")) {
             "no-store" -> Rules.Halves.NoStore
             "unreadable" -> Rules.Halves.Unreadable
-            else -> Rules.Halves.Read(o.getJSONArray("matching").strings(), o.getInt("others"), o.getInt("damaged"))
+            else -> Rules.Halves.Read(o.getJSONArray("matching").strings(), o.getInt("earlier"), o.getInt("others"), o.getInt("recent"), o.getInt("damaged"))
         }
 
         fun then(o: JSONObject): Rules.Step = when (o.getString("do")) {
@@ -115,7 +116,7 @@ class VectorsTest {
             "release" -> Rules.Step.Release(o.getJSONArray("copies").strings())
             else -> Rules.Step.Locked(LockedReason.entries.first { it.text == o.getString("why") })
         }
-        assertTrue(cases("steps").size > 15)
+        assertTrue(cases("steps").size > 20)
         for (c in cases("steps")) {
             val here = Rules.Here.valueOf(c.getString("here").uppercase())
             val account = Rules.Account.valueOf(c.getString("account").uppercase())
@@ -126,9 +127,10 @@ class VectorsTest {
             assertEquals(c.getString("name"), c.getString("then"), Rules.copyStep(halves(c.getJSONObject("halves")), copies, c.getLong("now")).name.lowercase())
         }
         for (c in cases("strays")) {
-            val halves = c.getJSONArray("halves").objects().map { it.getString("id") to it.getLong("madeAt") }
-            assertEquals(c.getJSONArray("then").strings(), Rules.strays(halves, c.getJSONArray("known").strings(), c.getLong("now")))
+            val (halves, copies, ended) = listOf("halves", "copies", "ended").map { c.getJSONArray(it).strings() }
+            assertEquals(c.getString("name"), c.getJSONArray("then").strings(), Rules.strays(halves, copies, ended))
         }
+        for (c in cases("underWay")) assertEquals(c.getBoolean("then"), Rules.underWay(c.getLong("madeAt"), c.getLong("now")))
     }
 
     @Test fun base64UrlIsReadOneWayOnly() {
@@ -145,8 +147,9 @@ class VectorsTest {
             Local(key.id, listOf(key)),
             Local(null, listOf(key), Making.Key(Format.newId(), Format.random(32).base64Url(), true, null, null)),
             Local(null, emptyList(), Making.Key(Format.newId(), Format.random(32).base64Url(), false, key.id, made)),
-            Local(key.id, listOf(key), Making.Copy(key.id, made, Ending(listOf("a", "b")), false)),
-            Local(key.id, listOf(key), Making.Copy(key.id, made, Ending.ALL, true)),
+            Local(key.id, listOf(key, HeldKey(Format.newId(), Format.random(32).base64Url(), unused = true)), Making.Copy(key.id, made)),
+            Local(key.id, listOf(key), seen = Seen(7, 1_764_700_000_000, Format.newId())),
+            Local(key.id, listOf(key), seen = Seen(7, 1_764_700_000_000, null)),
         )
         for (local in kept) assertEquals(local, Local.of(local.json()))
         for (other in listOf("", "{}", "not json", kept[1].json().replace("\"v\":1", "\"v\":2"))) assertNull(other, Local.of(other))

@@ -13,25 +13,34 @@ the repository. Read "What it protects from, and what it doesn't" before promisi
 
 ## Putting it in
 
-1. The server: `createKeyServer({ store, authorize, audit })`, on the project's Postgres.
+1. The server: `createKeyServer({ store, authorize, audit })`, on the project's Postgres. `audit` writes in a table of the
+   project's own (the README has its SQL): make it first, or no key is ever made.
    - Supabase Edge Functions, Deno: `npm:direct-keys@0.1.0`, and `postgresJsStore` from `npm:direct-keys@0.1.0/postgres`.
    - Node, Bun: `direct-keys`, and `pgStore` from `direct-keys/postgres`.
    - The tables are made on the first use; `npx direct-keys sql` prints them for a project with its own migrations.
-2. The app: the Swift package `DirectKeys`; on Android `direct-keys` with `direct-keys-blockstore` or
-   `direct-keys-huawei`; `direct-keys/client` in a browser, which opens the key with the code only.
-3. Call `open()` at each start and after each sign-in, and handle its five answers (`open`, `locked`, `sign-in`, `later`,
-   `empty`). Show the recovery code (`newCode`, then `save` once the person says they wrote it down) to everybody.
+2. The app: the Swift package `DirectKeys`; on Android, from JitPack, `com.github.guillecura.direct-keys:direct-keys` with
+   `:direct-keys-blockstore` or `:direct-keys-huawei` of the same group (never the short `com.github.guillecura:direct-keys`,
+   which brings the three); `direct-keys/client` in a browser, which opens the key with the code only.
+3. Call `open({ create })` at each start and after each sign-in, and handle its five answers (`open`, `locked`, `sign-in`,
+   `later`, `empty`) and what it throws (`gone`, `other_user`, `storage_failed`): none of them is a reason to start over.
+   With the key on the phone it answers at once and brings `check`: handle that answer too, with the same code. Show the
+   recovery code (`newCode`, then `save` once the person says they wrote it down) to everybody, and show what comes in
+   `older` with an `until`: a key that can still be brought back, until that day.
 4. Call `server.deleteUser(id)` once the account is deleted (never before), then `erase()` on the phone that asked for it,
    and `server.prune()` from a cron. `gone` is what other phones of a deleted account hear: don't erase on it by yourself.
+5. At a sign-out, `forget()`, and look at its answer: it does nothing when the phone would be the last to have a key. Never
+   `erase()`, which with an ended session takes the account for deleted.
 
 ## Rules
 
 - `authorize` returns `{ userId, signedInAt }`, where `signedInAt` is when the person last **signed in**, in
   milliseconds. Never the token's `iat` or `exp`: a refreshed token is new, and a stolen session would stay fresh for ever.
-  direct-auth: `sessionCreatedAt`. Supabase Auth: the newest `amr[].timestamp`, in seconds, times 1000. Never trust a user
-  id sent in a body.
-- The user id is part of what the key is sealed with: the same text on every platform and in `authorize`. UUIDs in lower
-  case (Swift's `uuidString` is upper case).
+  direct-auth: `sessionCreatedAt`. Supabase Auth: `auth.sessions.created_at`, by the token's `session_id`; never its `amr`,
+  which a second factor enrolled by whoever has the session makes new. Null when it can't be known. Never trust a user id
+  sent in a body.
+- `authorize` returns null for nobody and throws when it couldn't ask (the sign-in server down, too many requests).
+- The user id is part of what the key is sealed with, for ever: an id that never changes (no mail address, no phone), the
+  same text on every platform and in `authorize`. UUIDs in lower case (Swift's `uuidString` is upper case).
 - Never log, store, print or send a root key, a half, a proof or a recovery code, and never put a request body of these
   routes in a log. Don't add analytics to the screen that shows the code, and block screenshots there if the app does so
   elsewhere.
@@ -40,9 +49,13 @@ the repository. Read "What it protects from, and what it doesn't" before promisi
 - A test build that talks to another server with the same people needs a `namespace` of its own.
 - Pass `create: false` when the account already has sealed data: an empty table and a new person look the same to a server.
 - `startOver()` leaves everything sealed so far without its key, unless a half, the code or a phone brings the earlier one
-  back within 30 days. Only after the person was asked, with those words; never as a way out of an error.
-- Writing the audit event is waited for before a key is handed over, and a failure there hands nothing over: write a row,
-  and send the message from a queue. Tell the person of `released` and `replaced`.
+  back within 30 days. Only after the person was asked, with those words; never as a way out of an error, nor of `lost`.
+  To go back to a key there is `takeBack(key)`.
+- `behind` in an answer means that the server's data is older than this phone has seen: tell whoever runs it.
+- Writing the audit event is waited for before a key is handed over, made or replaced, and a failure there stops it: write a
+  row, and send the message from a queue. Tell the person of `released` and `replaced`.
+- The client runs in the app's own process only: not in an extension or a second process, which are given derived keys. In a
+  web page, `DeviceStore` needs `alone` (`navigator.locks`), or two tabs write over each other's key.
 - Don't call it a passkey, don't say nobody can open it: the server and the person's cloud together can, and so can a fresh
   session with that cloud. Where the project can have passkeys with the PRF extension, offer those too.
 - HUAWEI Drive asks the person to sign in with HUAWEI ID and to allow a folder: from a button that says what for, and with

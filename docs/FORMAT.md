@@ -17,9 +17,10 @@ A change to any of this is a version 2, with its own prefixes and labels, beside
 | --- | --- |
 | root key | 32 random bytes, made on the device (or the 32-byte key an app already had) |
 | half A, half B | 32 random bytes each, made on the device for one copy and never used again |
-| key id, copy id, code id | 16 random bytes, `b64u` |
+| key id | 16 bytes, `b64u`, [from the key itself](#a-keys-id) |
+| copy id, code id | 16 random bytes, `b64u` |
 | version | counts the changes of the key's record: 1 for what is made with the key, and one more for each change after |
-| user id | the app's own text for the person, 1 to 256 bytes, the same on every platform |
+| user id | the app's own text for the person, 1 to 256 bytes, the same on every platform and for ever: another one is another person |
 
 `place` below is the four fields `user id, key id, copy or code id, version`, the version in decimal.
 
@@ -57,24 +58,45 @@ What shows that somebody holds a secret, without giving it:
 ```
 half A's proof   = HKDF(half A, info = ctx("proof/half", user id, key id, copy id))
 the code's proof = HKDF(the 26 symbols, info = ctx("proof/code", user id, key id, code id))
-the root key's   = HKDF(root key, info = ctx("proof/root", user id, key id))
+the root key's   = HKDF(root key, info = ctx("proof/root", user id))
 check            = b64u(SHA-256(proof))
 ```
 
 The server is sent the proof and keeps the check. Half B goes only to who shows half A's proof, the code's copy to who
-shows the code's, and a record changes only for who shows the root key's.
+shows the code's, and a key changes only for who shows its own.
+
+## A key's id
+
+```
+key id = b64u(the first 16 bytes of SHA-256(the root key's proof))
+```
+
+It comes from the key, and not from a random generator, because that is the way with fewer things to go wrong:
+
+- **One key is never there under two ids, nor two keys under one.** A key that is brought back, by another phone or a month
+  later, has the id its documents name; two phones that bring the same key bring the same one. With random ids each of
+  those was a case to handle, and one of them was handled wrong.
+- **Nobody says which key they mean.** A request shows a proof, and the server works out the id: it can't be told that a key
+  is another one, so whoever has a session can't put a key of theirs under the id of the person's.
+- **The id in a half says which root key it is for.** What a device opens with that half and the server's is compared with
+  the id the half brought from the person's cloud: the server can't make it take another key, whatever it answers.
+
+What it costs: whoever has the id, which the server and the cloud do, can check a guess of the root key against it. Nobody
+guesses 32 random bytes; a key that came from a password could be guessed, which is why one is never brought here. And the
+same key of the same person has the same id on two servers, so who has both can tell.
 
 ## A half in the person's cloud
 
 One entry for each copy, under the copy's id, in the place `tag/copy id`, where `tag` is `b64u` of the first 16 bytes of
-SHA-256(`ctx("account", namespace, user id)`), so its name doesn't say whose it is (an id that can be guessed, a mail
-address say, can be checked against it). Its text is:
+SHA-256(`ctx("account", namespace, user id)`), so its name doesn't say whose it is (an id that can be guessed, a number that
+counts up say, can be checked against it). Its text is:
 
 ```
 dk1a.<key id>.<copy id>.<version>.<made at, ms>.<b64u(half A)>.<b64u(first 6 bytes of SHA-256 of all before this dot)>
 ```
 
-The checksum is there to tell a damaged entry from another copy's. It proves nothing: the copy's check does.
+The two numbers are in decimal, up to fifteen digits, with none in front for nothing. The checksum is there to tell a
+damaged entry from another copy's. It proves nothing: the copy's check does.
 
 ## The app's keys
 
@@ -90,16 +112,17 @@ It has not been reviewed by a cryptographer. It uses standard pieces the usual w
    oracle there, as hybrid key exchanges that concatenate their secrets do; HMAC as a PRF alone doesn't cover it, since no
    key of it is secret.
 2. **Half A is used twice**: with half B in the derivation, and alone in its proof. So is the code, and so is the root key
-   (its proof, and the app's keys; or the app's own algorithm, when an app brings the key it had, an X25519 private key
-   say). An app's key that isn't random, one from a password, could be guessed from its check: the clients say never to
-   bring one, and can't tell. The contexts are separate; that the same secret goes through both is what to look at.
+   (its proof and its id, and the app's keys; or the app's own algorithm, when an app brings the key it had, an X25519
+   private key say). An app's key that isn't random, one from a password, could be guessed from its id: the clients say
+   never to bring one, and can't tell. The contexts are separate; that the same secret goes through both is what to look at.
 3. **The proofs are bearer values**, the same each time, not an answer to a challenge. Who sees one on the wire can use it
    again, with a session as fresh as it asks for.
 4. **AES-GCM doesn't commit to its key.** A seal can be made to open under two keys by who knows both. We found no use for
-   that here, and the root key opened is compared with the account's check, which does commit; the check comes from the same
-   server.
+   that here, and the root key opened has to give the key id that came with half A, which does commit to it: by 16 bytes of
+   a SHA-256, so 128 bits against finding another key for an id, and 64 against making two of one's own with the same.
 5. **Going back in time.** A server that kept an old half B, or a database restored from a backup, can bring back a copy
-   that was ended, or a key that was given up. A device that has the key notices; a new one can't.
+   that was ended, or a key that was given up. A device that has the key notices, by a count of the changes that only goes
+   up; a new one can't.
 6. **One source of randomness.** The root key and both halves come from the same device's generator. A bad one breaks all
    of it, and nothing here mixes in another.
 7. **The five minutes** are the app's to say truly, and the whole of what stands between a cloud and the key.

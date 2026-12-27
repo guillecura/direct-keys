@@ -1,5 +1,11 @@
 package io.directkeys
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -16,7 +22,27 @@ internal fun interface Transport {
     suspend fun call(method: String, path: String, body: String?): Response
 }
 
-/** Over HttpURLConnection: no HTTP library to bring along for five calls. Called off the main thread ([DirectKeys]). */
+/** What goes on by itself, whoever asked for it: what `open()` checks after handing the key over, and what may hang. */
+internal val onItsOwn = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+/** It didn't answer in time. */
+internal class Late : Exception()
+
+/**
+ * What [work] gives, or [Late] when it takes longer than [ms]. It may be blocked for ever in a call that can't be cancelled,
+ * so it runs apart, and nothing waits with it.
+ */
+internal suspend fun <T> inTime(ms: Long, work: suspend () -> T): T {
+    val job = onItsOwn.async { work() }
+    return try {
+        withTimeout(ms) { job.await() }
+    } catch (e: TimeoutCancellationException) {
+        job.cancel()
+        throw Late()
+    }
+}
+
+/** Over HttpURLConnection: no HTTP library to bring along for six calls. Called off the main thread ([DirectKeys]). */
 internal class HttpTransport(
     baseUrl: String,
     private val timeoutMs: Int = 15_000,
@@ -25,9 +51,10 @@ internal class HttpTransport(
     private val base = baseUrl.trimEnd('/')
 
     override suspend fun call(method: String, path: String, body: String?): Response {
-        // The app's own session may need the network too, to renew itself: failing there is not having asked.
+        // The app's own session may need the network too, to renew itself: failing there is not having asked, and it is
+        // waited for no longer than the rest.
         val sent = try {
-            headers()
+            inTime(timeoutMs.toLong(), headers)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

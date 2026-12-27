@@ -21,7 +21,7 @@ import kotlin.io.encoding.Base64
 internal object Format {
     /** The root key, each half, a proof and a check: 32 bytes. */
     const val KEY_BYTES = 32
-    /** A key's id and a copy's: 16 random bytes, 22 characters of base64url. */
+    /** An id: 16 bytes, 22 characters of base64url. A copy's and a code's are random; a key's comes from the key ([keyId]). */
     const val ID_BYTES = 16
     private const val NONCE_BYTES = 12
     private const val TAG_BYTES = 16
@@ -158,9 +158,15 @@ internal object Format {
     fun codeProof(symbols: String, userId: String, keyId: String, id: String): ByteArray =
         hkdf(symbols.toByteArray(Charsets.UTF_8), context("proof/code", userId, keyId, id))
 
-    fun rootProof(root: ByteArray, userId: String, keyId: String): ByteArray = hkdf(root, context("proof/root", userId, keyId))
+    fun rootProof(root: ByteArray, userId: String): ByteArray = hkdf(root, context("proof/root", userId))
 
     fun check(proof: ByteArray): String = sha256(proof).base64Url()
+
+    /**
+     * A key's id: the first 16 bytes of its proof's SHA-256. It comes from the key and nobody chooses it, so the same key
+     * is never there under two ids, nor two keys under one.
+     */
+    fun keyId(root: ByteArray, userId: String): String = sha256(rootProof(root, userId)).copyOf(ID_BYTES).base64Url()
 
     // MARK: The app's own keys, and the person's cloud
 
@@ -175,6 +181,9 @@ internal object Format {
      * milliseconds), and the half.
      */
     class Half(val keyId: String, val id: String, val version: Long, val madeAt: Long, val personal: ByteArray) {
+        /** Without the half, so one in a log shows nobody's. */
+        override fun toString(): String = "Half(id=$id)"
+
         /** One line of text, with a checksum that tells a damaged entry from one that belongs to another copy. */
         val entry: String
             get() {

@@ -13,8 +13,11 @@ internal object Rules {
         /** There is one, and it couldn't be read. */
         data object Unreadable : Halves
 
-        /** Read: the ids of the copies its halves open, how many belong to none, and how many are damaged. */
-        data class Read(val matching: List<String>, val others: Int, val damaged: Int) : Halves
+        /**
+         * Read: the ids of the copies of the account's key its halves open, how many open one of a key that was given up,
+         * how many belong to none (and how many of those were made minutes ago, [underWay]), and how many are damaged.
+         */
+        data class Read(val matching: List<String>, val earlier: Int, val others: Int, val recent: Int, val damaged: Int) : Halves
     }
 
     /** This device's key: none, the account's (`SAME`, which needs the server to say so), or one that isn't. */
@@ -34,16 +37,31 @@ internal object Rules {
 
     fun step(here: Here, account: Account, halves: Halves, create: Boolean): Step = when (account) {
         Account.UNKNOWN -> if (here == Here.NONE) Step.Wait else Step.Use(checked = false)
-        Account.NONE -> if (here != Here.NONE) Step.Publish else if (create) Step.Create else Step.Empty
+        Account.NONE -> when {
+            here != Here.NONE -> Step.Publish
+            // Another phone is making the first one.
+            halves is Halves.Read && halves.recent > 0 -> Step.Wait
+            // The server lost a key, or it is another server's half: none is made in its place.
+            halves is Halves.Read && halves.others + halves.damaged > 0 -> Step.Locked(LockedReason.LOST)
+            create -> Step.Create
+            else -> Step.Empty
+        }
         Account.KEY -> when {
             here == Here.SAME -> Step.Use(checked = true)
             halves !is Halves.Read -> Step.Locked(LockedReason.NO_STORE)
             halves.matching.isNotEmpty() -> Step.Release(halves.matching)
+            halves.earlier > 0 -> Step.Locked(LockedReason.GIVEN_UP)
             halves.others > 0 -> Step.Locked(LockedReason.OTHER_HALF)
             halves.damaged > 0 -> Step.Locked(LockedReason.DAMAGED_HALF)
             else -> Step.Locked(LockedReason.NO_HALF)
         }
     }
+
+    /** How long another phone may take to make the account's first key: its half goes to the cloud before the server has the rest. */
+    const val MAKING_MS = 10 * 60_000L
+
+    /** Whether a half the server knows nothing of may be of a key that is being made right now ([madeAt] is the server's clock). */
+    fun underWay(madeAt: Long, now: Long): Boolean = now - madeAt in (1 - MAKING_MS)..<MAKING_MS
 
     enum class CopyStep { KEEP, ADD, LEAVE }
 
@@ -57,13 +75,10 @@ internal object Rules {
         else -> CopyStep.ADD
     }
 
-    /** How old a half the server knows nothing of must be before a device that holds the key clears it. */
-    const val STRAY_MS = 7 * 86_400_000L
-
     /**
-     * The halves that open nothing any more ([halves]: ids and when they were made): of copies the server no longer has,
-     * made more than a week ago, so none is one another device is putting there right now.
+     * The halves to take out of the cloud, by their ids: those of a copy that the server says it had and destroyed. One it
+     * says nothing of is left alone, however old: the server may be another, or have gone back in time, and that half be the
+     * good one.
      */
-    fun strays(halves: List<Pair<String, Long>>, known: Collection<String>, now: Long): List<String> =
-        halves.filter { (id, madeAt) -> id !in known && now - madeAt > STRAY_MS }.map { it.first }
+    fun strays(halves: List<String>, copies: List<String>, ended: List<String>): List<String> = halves.filter { it in ended && it !in copies }
 }

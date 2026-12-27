@@ -20,16 +20,18 @@ import kotlin.coroutines.resumeWithException
 
 /**
  * The person's half in Google Block Store: kept by Google Play services on the phone, taken with it to a new one when the
- * person sets that up from the old one (by cable, wifi or their Google backup), and back again when the app is installed
- * again. Nothing is asked of anybody.
+ * person sets that up from the old one (by cable, wifi or their Google backup) and takes their Google account along, and
+ * back again when the app is installed again. Nothing is asked of anybody.
  *
  * What Google's own guide says, and it matters here (developer.android.com/identity/block-store):
  *
  * - The cloud copy is end to end encrypted when the phone has a screen lock and Android 9 or later. Without one Google
  *   could read this half, which opens nothing by itself. An app that would rather have no cloud copy than that one
  *   passes [encryptedOnly]: until there is a screen lock, `open()` says `FAILED` for the cloud.
- * - It isn't a synced folder: a phone set up as new, without restoring, gets nothing, and two phones in use each have
- *   their own. Each puts a copy of its own, which the server keeps side by side.
+ * - It isn't a synced folder: a phone set up as new, without restoring, gets nothing, nor does one that leaves the Google
+ *   account behind, and two phones in use each have their own. Each puts a copy of its own, which the server keeps side by
+ *   side.
+ * - Clearing the app's data may clear this too, and always takes the key: then only another phone or the code opens it.
  * - An app has 16 entries, of 4 KB. This uses one for each account signed in on the phone, two for a month after a
  *   rotation.
  * - Storing anything with the backup flag off makes Block Store delete the app's cloud copy at the next sync. This always

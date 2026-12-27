@@ -14,9 +14,9 @@ public protocol DeviceStore: Sendable {
 }
 
 /// The root key in the Keychain: a generic password readable once the device has been unlocked after a restart, never
-/// synchronized nor moved to another device in a backup. The Keychain outlives the app: deleting the app leaves the
-/// key, and installing it again finds it.
-public struct KeychainDeviceStore: DeviceStore {
+/// synchronized nor moved to another device in a backup. Today it outlives the app being deleted, and installing it again
+/// finds the key; Apple doesn't promise that it will.
+public struct KeychainDeviceStore: DeviceStore, Hashable {
     public let service: String
     public let account: String
     public let accessGroup: String?
@@ -75,6 +75,58 @@ public final class MemoryDeviceStore: DeviceStore, @unchecked Sendable {
 
     public func read() throws -> Data? { lock.withLock { data } }
     public func write(_ data: Data?) throws { lock.withLock { self.data = data } }
+}
+
+/// Whose turn it is with a store: one call at a time, in the order they came. Every `DirectKeys` of one store in this
+/// process has the same: a screen made again makes another for the same account, and what one is about to write has to be
+/// what it read.
+final class Turns: @unchecked Sendable {
+    private let lock = NSLock()
+    private var busy = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    /// Resumes `next` when its turn comes. It ends with `pass()`.
+    func take(_ next: CheckedContinuation<Void, Never>) {
+        let now = lock.withLock {
+            defer { busy = true }
+            if busy { waiting.append(next) }
+            return !busy
+        }
+        if now { next.resume() }
+    }
+
+    func pass() {
+        let next = lock.withLock {
+            busy = !waiting.isEmpty
+            return waiting.isEmpty ? nil : waiting.removeFirst()
+        }
+        next?.resume()
+    }
+
+    /// Two stores that say they are equal are one; one that is an object is itself; of any other, nobody can tell.
+    static func of(_ store: any DeviceStore) -> Turns {
+        let place: AnyHashable
+        if let store = store as? any Hashable {
+            place = AnyHashable(store)
+        } else if type(of: store) is AnyClass {
+            place = ObjectIdentifier(store as AnyObject)
+        } else {
+            return Turns()
+        }
+        return all.lock.withLock {
+            if let turns = all.of[place]?.turns { return turns }
+            let turns = Turns()
+            all.of[place] = Weak(turns: turns)
+            return turns
+        }
+    }
+
+    private struct Weak { weak var turns: Turns? }
+    private final class All: @unchecked Sendable {
+        let lock = NSLock()
+        var of: [AnyHashable: Weak] = [:]
+    }
+    private static let all = All()
 }
 
 /// The Keychain refused: its OSStatus.

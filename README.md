@@ -2,21 +2,21 @@
 
 **A key that follows its person to a new phone by itself, and that neither your server nor their cloud can open alone.** An app that encrypts what people keep in it, end to end, has one hard problem: the key has to outlive the phone. Here the phone makes a random key and seals it with two random halves. One goes to the person's own cloud (the iCloud Keychain, Google Block Store, HUAWEI Drive), the other to your server, which hands it back only to a session that signed in minutes ago, on a device that proves it holds the first. A new phone with both opens the key and asks for nothing; with one missing, a recovery code opens it.
 
-> **0.1.0 is not published, and no cryptographer has reviewed it.** The Android library hasn't been compiled yet. [What has been tried, and what hasn't](#what-has-been-tried) says which parts have run, and where.
+> **0.1.0 is not published, and no cryptographer has reviewed it.** Its tests pass in the three languages, on a computer; no half has reached a second phone yet. [What has been tried, and what hasn't](#what-has-been-tried) says which parts have run, and where.
 
 ```ts
 // The server: Deno, Node, Bun, Workers. Postgres keeps half B and the sealed keys; it can open none of them.
-const server = createKeyServer({ store: postgresJsStore(sql), authorize });
+const server = createKeyServer({ store: postgresJsStore(sql), authorize, audit });
 Deno.serve((req) => server.fetch(req));
 ```
 
 ```swift
 // The phone, at each start and after each sign-in.
 let keys = DirectKeys(url: url, userId: user.id) { ["Authorization": "Bearer \(try await session.accessToken())"] }
-if case .open(let open) = try await keys.open() { vault.key = open.key.derive("documents") }
+if case .open(let open) = try await keys.open(create: !account.hasDocuments) { vault.key = open.key.derive("documents") }
 ```
 
-Zero dependencies, and no cryptography of its own: HKDF-SHA-256 and AES-256-GCM as WebCrypto, CryptoKit and Android's JCA have them. The three clients are held to one format by [shared test vectors](vectors/v1.json).
+Zero dependencies, and no cipher, hash or random generator of its own: AES-256-GCM, SHA-256 and HMAC are WebCrypto's, CryptoKit's and Android's. So is HKDF, but for Android, whose platform has none: there it is [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869)'s two steps over its HMAC. The three clients are held to one format by [shared test vectors](vectors/v1.json).
 
 | Where half A goes | Adapter | Nothing asked of the person |
 | --- | --- | --- |
@@ -36,11 +36,11 @@ Zero dependencies, and no cryptography of its own: HKDF-SHA-256 and AES-256-GCM 
 - [How it works](#how-it-works)
 - [What it protects from, and what it doesn't](#what-it-protects-from-and-what-it-doesnt)
 - [It isn't a passkey](#it-isnt-a-passkey)
-- [The server](#the-server): [Supabase](#on-supabase), [Node](#on-a-server-with-node), [options](#options), [who is told](#telling-the-person), [deleting an account](#deleting-an-account)
-- [The app](#the-app): [iOS and macOS](#ios-and-macos), [Android](#android), [Huawei](#huaweis-phones), [the web](#the-web)
+- [The server](#the-server): [when somebody signed in](#when-somebody-signed-in), [Supabase](#on-supabase), [Node](#on-a-server-with-node), [options](#options), [telling the person](#telling-the-person), [deleting an account](#deleting-an-account)
+- [The app](#the-app): [the user id](#the-user-id-is-for-ever), [iOS and macOS](#ios-and-macos), [Android](#android), [Huawei](#huaweis-phones), [the web](#the-web)
 - [What `open()` answers](#what-open-answers)
 - [The recovery code](#the-recovery-code)
-- [Rotating, and starting over](#rotating-and-starting-over)
+- [Rotating, starting over, going back](#rotating-starting-over-going-back)
 - [An app that has a key already](#an-app-that-has-a-key-already)
 - [What has been tried](#what-has-been-tried)
 - [With an AI agent](#with-an-ai-agent)
@@ -61,9 +61,11 @@ root key: 32 random bytes, made on the phone. The app's keys come from it.
 - **A new phone** finds half A in the person's cloud, proves to your server that it holds it (a value derived from it, one way), gets half B and the seal, and opens the root key. The person signed in; that is all they did.
 - **Half B leaves the server only** for that person, in a session that signed in within five minutes, on a device that proved it holds half A. A stolen session without the cloud gets nothing, not even to keep for later.
 - **Your server is told before it happens** (`audit`), so the app can write to the person: "your key was opened on a new phone".
+- **A phone that has the key waits for nobody.** `open()` hands it over at once, with no network, a session that ended or a cloud that hangs, and asks meanwhile.
 - **Every copy is added beside the others, never over one.** A half may be the only one left: a wrong half, a damaged one or one from another cloud account is told apart, left where it is, and a phone that has the key puts a good one beside it. A copy that was replaced can still be opened for 30 days, because nobody can know whether the new half has reached the cloud yet.
-- **It survives stopping anywhere.** What a phone is about to do is written down before it starts, so one that dies halfway goes on with the same thing. The tests cut the power at every single read and write.
+- **It survives stopping anywhere.** What a phone is about to do is written down before it starts, so one that dies halfway goes on with the same thing. The tests cut the power at every read and write of each call that changes something, start a phone in more than a thousand states, and run hundreds of histories at random, with answers lost, requests that arrive late and backups put in the server's place.
 - **Two phones at once** never undo each other: each change names the version it makes, and the one that comes second looks again.
+- **A server put back from a backup** is noticed by a phone that has seen it say more: it keeps the key in use and tells the app (`behind`). And a half leaves the cloud only when the server says that it destroyed its copy, or has just refused it: never for being one it doesn't know.
 
 The person's cloud and the phone's are not the same everywhere, so one account may have several copies, each with its own halves: an iPhone's in iCloud, a Huawei's in HUAWEI Drive. They all seal the same root key.
 
@@ -75,7 +77,7 @@ The format, byte for byte, is in [docs/FORMAT.md](docs/FORMAT.md), with what a r
 | --- | --- | --- |
 | Your server; whoever copies its database or a backup of it | half B, the seals, and hashes that prove nothing alone | No. They lack half A (256 random bits) and the code (130) |
 | Google, Apple or Huawei; whoever gets into the person's cloud | half A | No. Half B is only handed to the person's own fresh session |
-| A thief with the person's session, even a fresh one | what the person's session reaches | No. Half B isn't handed over without half A. The worst they can do is [start over](#rotating-and-starting-over), which the person is told of and can undo for 30 days |
+| A thief with the person's session, even a fresh one | what the person's session reaches | No. Half B isn't handed over without half A. The worst they can do is [start over](#rotating-starting-over-going-back), which the person is told of and can undo for 30 days: only who holds a key can cut its wait short, and nothing the thief sends uses up what the person may do |
 | **Your server and their cloud together** | both halves | **Yes.** You and the cloud's company, a court that orders both, or a thief who got into both |
 | **A fresh session and the person's cloud** | both halves | **Yes.** To your server that is the person. `audit` tells you; it doesn't stop them |
 | Whoever has the recovery code and a fresh session | the code | Yes. That is what the code is for |
@@ -83,9 +85,10 @@ The format, byte for byte, is in [docs/FORMAT.md](docs/FORMAT.md), with what a r
 
 Read these before you rely on it:
 
+- **Everything rests on your sign-in.** Half B goes to whoever it says has just signed in. If a session can make itself fresh (change its own password, say, and sign in with that), a stolen one is a fresh one. See [when somebody signed in](#when-somebody-signed-in).
 - **The two places are only as separate as the accounts behind them.** If people sign in to your app with Google, or with a code sent to a Gmail address, whoever takes over that Google account can sign in *and* may restore that Google cloud. The same goes for Apple and Huawei. Block Store's cloud copy, when the phone has a screen lock, and the iCloud Keychain are end to end encrypted, so the account alone doesn't open them; HUAWEI Drive is encrypted by Huawei, who doesn't say who holds the key. Asking for something else in `authorize` before a release (a second factor) separates them again.
 - **It protects from your server, not from your app.** Whoever can ship an update of the app can ship one that sends the key away. In a browser that is every page load: the code that opens the key comes from the server it is protected from.
-- **A server that lies** can refuse, delete, or bring back an older copy of the same person's; it can't read, nor make a phone take one key for another. A phone that has the key notices most of it; a new one can't tell an old answer from a new one.
+- **A server that lies** can refuse, delete, or bring back an older copy of the same person's; it can't read, nor make a phone take one key for another: a key's id comes from the key. A phone that has the key notices most of it; a new one can't tell an old answer from a new one.
 - **If somebody had both halves, new halves don't help**: they have the root key. Start over, and seal the data again with the new one.
 - **The server knows** who has a key, when, how many copies and in which clouds, and when each was last opened. It isn't hidden from you.
 - **The database keeps half B as it is.** Whoever reads the table has it, which is why it opens nothing alone. To seal it under a key of yours as well, wrap the store.
@@ -100,7 +103,9 @@ This is for when there is no passkey: phones without a provider for them, people
 
 ## The server
 
-`createKeyServer({ store, authorize })` is a plain `Request → Response`: hand it to whatever serves requests. It makes its tables on the first use.
+`createKeyServer({ store, authorize, audit })` is a plain `Request → Response`: hand it to whatever serves requests. It makes its tables on the first use.
+
+### When somebody signed in
 
 The one thing to get right is `authorize`. It answers whose session this is, and **when that person last signed in**:
 
@@ -108,7 +113,13 @@ The one thing to get right is `authorize`. It answers whose session this is, and
 authorize: async (req) => ({ userId, signedInAt })   // milliseconds or a Date; null for nobody
 ```
 
-Not when the token was issued: a refreshed token is new, and nobody signed in. Taken from there, a stolen session would stay fresh for ever. With [direct-auth](https://github.com/guillecura/direct-auth) it is `sessionCreatedAt`; with Supabase Auth, the newest `timestamp` in the token's `amr` claim, which is in seconds. Without it nothing is ever handed over. And ask your sign-in whether the account is still there, rather than reading the token alone.
+- **Not when the token was issued** (`iat`): a refreshed token is new, and nobody signed in. Taken from there, a stolen session would stay fresh for ever.
+- **Nor when the session last did something by itself**, like adding a second factor of the thief's own.
+- With [direct-auth](https://github.com/guillecura/direct-auth) it is `sessionCreatedAt`; with Supabase Auth, `created_at` of the session in `auth.sessions`, by the token's `session_id`.
+- **A session alone shouldn't be able to become a new one.** Ask for the old password, or a recent sign-in, before changing a password or the address the codes go to.
+- **Null is "nobody", and throwing is "I couldn't ask".** Ask your sign-in whether the account is still there, rather than reading the token alone; and when it answers that it is down, throw, or phones that have their key are told that their session ended.
+
+When it can't know `signedInAt`, say null: then nothing is ever handed over.
 
 ### On Supabase
 
@@ -119,7 +130,7 @@ import { createKeyServer } from "npm:direct-keys@0.1.0";
 import { postgresJsStore } from "npm:direct-keys@0.1.0/postgres";
 
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false });
-const server = createKeyServer({ store: postgresJsStore(sql), authorize: session, audit });   // session: see the example
+const server = createKeyServer({ store: postgresJsStore(sql), authorize: session, audit });   // both: see the example
 Deno.serve((req) => server.fetch(req));
 ```
 
@@ -127,7 +138,9 @@ Deno.serve((req) => server.fetch(req));
 supabase functions deploy keys --no-verify-jwt     # it checks the session itself
 ```
 
-The tables (`keys_records`, `keys_limits`, `keys_meta`) have row level security on, no policies, and nothing granted to `anon` or `authenticated`: the Data API can't reach them. `npx direct-keys sql` prints them, for a project that keeps its own migrations. [examples/supabase](examples/supabase/functions/keys/index.ts) has the whole function, with `session`.
+The tables (`keys_records`, `keys_limits`, `keys_meta`) have row level security on, no policies, and nothing granted to `anon` or `authenticated`: the Data API can't reach them with a person's session, though it can with the project's service key, like everything else there. `npx direct-keys sql` prints them, for a project that keeps its own migrations. [examples/supabase](examples/supabase/functions/keys/index.ts) has the whole function, with `session`, and [the SQL it needs](examples/supabase/migrations/20261226000000_keys.sql).
+
+Turn **Secure password change** on in the project's Auth settings: with it off, whoever has an old session can change the password with it, and sign in.
 
 ### On a server, with Node
 
@@ -140,7 +153,7 @@ const server = createKeyServer({ store: pgStore(new pg.Pool()), authorize, audit
 setInterval(() => void server.prune(), 60 * 60 * 1000).unref();   // destroys what waited out its time
 ```
 
-[examples/node](examples/node/server.ts) has the dozen lines between `node:http` and `server.fetch`, beside direct-auth. On Bun it is `Bun.serve({ fetch: server.fetch })`; Hono, a Next.js route handler or a Worker take `server.fetch` as it is.
+[examples/node](examples/node/server.ts) is a whole server beside direct-auth, with [the lines between `node:http` and `server.fetch`](examples/node/listen.ts). On Bun it is `Bun.serve({ fetch: server.fetch })`; Hono, a Next.js route handler or a Worker take `server.fetch` as it is.
 
 ### Options
 
@@ -148,13 +161,13 @@ setInterval(() => void server.prune(), 60 * 60 * 1000).unref();   // destroys wh
 | --- | --- |
 | `store` | Where the records are: `postgresJsStore(sql)`, `pgStore(pool)`, `memoryStore()`, or one of your own. |
 | `authorize(req)` | Whose session, and when they signed in. Above. |
-| `audit(event, req)` | Told of everything that happens to a person's key. Below. |
+| `audit(event, req)` | Who hears of what happens to a person's key. Below. It has to be said: `null` is for nobody. |
 | `freshMs` | How long after signing in half B may be handed over (5 minutes). |
-| `graceMs` | How long a copy that was replaced, or a key given up, can still be opened (30 days). |
-| `maxCopies` | Copies in use at once, one for each cloud of the person's (10). One more makes the one used longest ago wait to go. |
-| `limits` | Per person and hour: `releases` (10), `misses` (20), `changes` (60). A thief's misses never use up the person's releases. |
+| `graceMs` | How long a copy that was replaced, or a key given up, can still be opened (30 days). `Infinity` is a hundred years. |
+| `maxCopies` | Copies in use at once, one for each cloud of the person's (10). One more makes the one used longest ago wait to go; a phone that opens the app says once a day that it uses its own. |
+| `limits` | Per person and hour: `releases` (10), `misses` (20, proofs that match nothing), `changes` (60, counted for each key by itself). |
 | `basePath`, `origins` | Where it answers (`/keys`); the browser origins allowed to call it. |
-| `observe(event)` | Failures worth a look: the store, `authorize` or `audit` throwing, a `signedInAt` in seconds. |
+| `observe(event)` | Failures worth a look: the store, `authorize` or `audit` throwing, a `signedInAt` in seconds, a record that can't be read. |
 
 `server.status(userId)` says what the server has of a person, without halves; `server.prune()` destroys what is past its wait, and wants calling once an hour or a day.
 
@@ -162,18 +175,29 @@ The limits don't keep half B safe (the proof and the fresh session do; one relea
 
 ### Telling the person
 
-`audit` is what makes a break-in visible. For `released`, half B or the code's copy is about to be handed over: it is waited for, and **if it throws, nothing is handed over** (`503 audit_failed`). So write the event down there and send the message from a queue, such as [direct-push](https://github.com/guillecura/direct-push)'s outbox; catch your own errors if you would rather release anyway.
+**`audit` is how the person finds out** that somebody opened their key, or put another in its place. What they have to hear of (`created`, `released`, `replaced`, `taken_back`, `code_changed`) is told right before it happens, and doesn't happen if `audit` throws: `503 audit_failed`, and nothing is made, handed over or changed. A server that dies in between, or two phones that ask at once, leave an alarm too many, never one too few. So write the event down there and send the message from a queue, such as [direct-push](https://github.com/guillecura/direct-push)'s outbox; catch your own errors if you would rather go on without it.
+
+```sql
+create table if not exists key_events (
+  id bigint generated always as identity primary key,
+  user_id text not null,
+  type text not null,
+  detail jsonb not null,
+  at timestamptz not null default now()
+);
+alter table key_events enable row level security;   -- on Supabase: with no policies, only the server reads it
+```
 
 ```ts
 audit: async (event) => {
-  await sql`insert into key_events (user_id, type, detail) values (${event.userId}, ${event.type}, ${JSON.stringify(event)})`;
+  await sql`insert into key_events (user_id, type, detail) values (${event.userId}, ${event.type}, ${sql.json({ ...event })})`;
 }
 ```
 
 | `type` | |
 | --- | --- |
 | `released` | A device has opened the key, or is about to. **Tell the person**, with `ways` (`icloud-keychain`, `block-store`, `huawei-drive`, `code`) |
-| `replaced` | Somebody started over. **Tell the person**: if it wasn't them, any phone that still has the key can take it back |
+| `replaced` | Somebody started over. **Tell the person**: if it wasn't them, any phone that still has the key can take it back, and so can their cloud or their code, for 30 days |
 | `code_changed` | A new recovery code. Worth telling |
 | `refused` | Asked for and not given, with `reason`: `reauth_needed`, `no_match`, `wrong_proof`, `rate_limited`. Told up to the limit, then once more, so nobody can flood you with them |
 | `created`, `copy_added`, `copies_ended`, `taken_back`, `deleted` | For the log |
@@ -182,25 +206,33 @@ An event never carries a half, a seal or a proof.
 
 ### Deleting an account
 
-`await server.deleteUser(userId)`, once the account is gone, destroys half B, the seals and the hashes: the half left in the person's cloud opens nothing. For a day after, nothing is taken from a session that began before it, because a phone whose token outlived the account would put its key back; it hears `gone`. Then the phone that asked for the deletion calls `keys.erase()`, which clears its own copy and the halves in the cloud.
+`await server.deleteUser(userId)`, once the account is gone, destroys half B, the seals and the hashes: the half left in the person's cloud opens nothing. For a day after, nothing is taken from a session that began before it, because a phone whose token outlived the account would put its key back; it hears `gone`. Then the phone that asked for the deletion calls `keys.erase()`, which clears its own copy and the halves in the cloud, and refuses (`not_deleted`) while the server still has a key of the account's. A session that ended is what a deletion leaves, so with one it goes ahead without asking: at a sign-out it is `forget()`, never this. A cloud that nobody cleared keeps a half that opens nothing: if the same user id ever signs up again, the first phone says `lost`, and the person starts over.
 
-On Postgres a trigger makes sure of it, however the account goes:
+On Postgres a trigger makes sure of it, however the account goes. It can be there before direct-keys has made its tables; with a `tablePrefix`, put it in the name:
 
 ```sql
-create function public.forget_keys() returns trigger language plpgsql security definer set search_path = '' as $$
+create or replace function public.forget_keys() returns trigger language plpgsql security definer set search_path = '' as $$
 begin
-  delete from public.keys_records where user_id = old.id::text;
+  if to_regclass('public.keys_records') is not null then
+    delete from public.keys_records where user_id = old.id::text;
+  end if;
   return old;
 end $$;
 
-create trigger forget_keys after delete on auth.users for each row execute function public.forget_keys();
+create or replace trigger forget_keys after delete on auth.users for each row execute function public.forget_keys();
 ```
 
 A row deleted is still in your database's backups until those expire. Say so where you say how long you keep things.
 
 ## The app
 
-One instance per account, in one process, made once somebody has signed in. **The user id has to be the same text on every platform, and the one `authorize` gives**: it is part of what the key is sealed with. A UUID goes in lower case (Swift's `uuidString` is upper case). When they differ, the client stops with `other_user` before anything is sealed.
+Made once somebody has signed in, one for each account. The calls of two for the same account wait for each other, but only within one process: an extension of the app, or a second process of its, doesn't open the key by itself; the app gives it what `derive` gives.
+
+### The user id is for ever
+
+It is part of every seal, every proof and the name of what is in the person's cloud. So give it **an id that never changes**, not an address or a phone number: under another one, neither the cloud nor the recovery code opens anything, and moving the row in the database doesn't help. Moving to another sign-in keeps the ids, or starts everybody over.
+
+And it is **the same text on every platform, and the one `authorize` gives**. A UUID goes in lower case (Swift's `uuidString` is upper case). When they differ, the client stops with `other_user` before anything is sealed.
 
 ### iOS and macOS
 
@@ -213,26 +245,37 @@ let keys = DirectKeys(url: URL(string: "https://api.example.com/keys")!, userId:
     ["Authorization": "Bearer \(try await session.accessToken())"]
 }
 
-switch try await keys.open() {                       // at each start, and after each sign-in
-case .open(let open):
-    vault.key = open.key.derive("documents")         // a SymmetricKey; another name is another key
-    if open.code == false { offerRecoveryCode() }
-case .locked(let why, code: let code, older: _):     // see "What open() answers"
-    code ? askForRecoveryCode() : explain(why)
-case .signIn: signInAgain()                          // then open() again
-case .later: tryLater()
-case .empty: break
+func show(_ answer: Opened) {
+    switch answer {
+    case .open(let open):
+        vault.key = open.key.derive("documents")         // a SymmetricKey; another name is another key
+        if open.code == false { offerRecoveryCode() }
+    case .locked(let locked):                            // see "What open() answers"
+        locked.code ? askForRecoveryCode() : explain(locked)
+    case .signIn: signInAgain()                          // then open() again
+    case .later: tryLater()
+    case .empty: break
+    }
 }
+
+// At each start, and after each sign-in. `create`: may a first key be made, or does the account have sealed data already?
+let first = try await keys.open(create: !account.hasDocuments)
+show(first)
+if let check = first.check { show(try await check.value) }   // it was on this phone: what the server and iCloud say of it
 ```
 
-The half is a synchronizable Keychain item, and the root key one of this device only, readable after the first unlock. An iPhone app needs no capability for it; a Mac app has to be signed with an application identifier, and one that shares the halves with it, or with an extension, takes a Keychain access group (`ICloudKeychain(accessGroup:)`). Nothing tells an app whether iCloud Keychain is on, and on a new iPhone it can take a while to bring the half: `locked(.noHalf)` may open by itself later.
+The half is a synchronizable Keychain item, and the root key one of this device only, readable after the first unlock. An iPhone app needs no capability for it; a Mac app has to be signed with an application identifier, and one that shares the halves with it, or with an extension, takes a Keychain access group (`ICloudKeychain(accessGroup:)`).
+
+- Nothing tells an app whether iCloud Keychain is on, and on a new iPhone it can take a while to bring the half: `noHalf` may open by itself later.
+- **Transferring the app to another developer account cuts off both the key on the phone and the half in iCloud**, since both are in the Keychain: Apple says that what an app kept there [can't be read after the first update](https://developer.apple.com/help/app-store-connect/transfer-an-app/overview-of-app-transfer) by the new team. Have everybody save a recovery code before.
+- Today a Keychain item outlives the app being deleted, and nobody promises that it will.
 
 ### Android
 
 JitPack: `maven("https://jitpack.io")` in the repositories, then the client and the cloud the app uses:
 
 ```kotlin
-implementation("com.github.guillecura:direct-keys:v0.1.0")
+implementation("com.github.guillecura.direct-keys:direct-keys:v0.1.0")
 implementation("com.github.guillecura.direct-keys:direct-keys-blockstore:v0.1.0")   // phones with Google Play services
 implementation("com.github.guillecura.direct-keys:direct-keys-huawei:v0.1.0")       // Huawei's: below
 ```
@@ -242,23 +285,28 @@ val keys = DirectKeys(context, "https://api.example.com/keys", user.id, BlockSto
     mapOf("Authorization" to "Bearer ${session.accessToken()}")
 }
 
-when (val r = keys.open()) {
+fun show(answer: Opened) = when (answer) {
     is Opened.Open -> {
-        vault.key = SecretKeySpec(r.key.derive("documents"), "AES")
-        if (r.code == false) offerRecoveryCode()
+        vault.key = SecretKeySpec(answer.key.derive("documents"), "AES")
+        if (answer.code == false) offerRecoveryCode() else Unit
     }
-    is Opened.Locked -> if (r.code) askForRecoveryCode() else explain(r.why)
+    is Opened.Locked -> if (answer.code) askForRecoveryCode() else explain(answer)
     is Opened.SignIn -> signInAgain()
     is Opened.Later -> tryLater()
-    Opened.Empty -> Unit
+    is Opened.Empty -> Unit
 }
+
+val first = keys.open(create = !account.hasDocuments)   // at each start, and after each sign-in
+show(first)
+first.check?.let { show(it.await()) }                   // it was on this phone: what the server and the cloud say of it
 ```
 
-The root key is kept encrypted under a key of the Android Keystore. Each cloud is a module of its own, so an app for Huawei's phones never carries Google's library, nor the other way round.
+The root key is kept encrypted under a key of the Android Keystore, in a file that no backup takes to another phone. Each cloud is a module of its own, so an app for Huawei's phones never carries Google's library, nor the other way round. Take them by those names: the shorter one JitPack gives every repository, `com.github.guillecura:direct-keys`, brings the three, with both companies' libraries.
 
 What [Google says of Block Store](https://developer.android.com/identity/block-store) decides when a new phone has the half:
 
-- It comes back when the person **sets the new phone up from the old one or from its backup**, and with the app when it is installed again if the phone's Google backup is on. A phone set up as new has nothing: that is `NO_HALF`, and the recovery code.
+- It comes back when the person **sets the new phone up from the old one or from its backup, and takes their Google account along**: [without the account, nothing of it comes](https://developer.android.com/identity/block-store/testing-restore-flows). And with the app when it is installed again, if the phone's Google backup is on. A phone set up as new has nothing: that is `NO_HALF`, and the recovery code.
+- **Clearing the app's data [may take the half with it](https://developers.google.com/android/reference/com/google/android/gms/auth/blockstore/BlockstoreClient)**, and always takes the key.
 - Restoring from the cloud takes a Pixel with Android 9 or any other phone with Android 12.
 - The cloud copy is end to end encrypted with a screen lock and Android 9. Without one Google could read half A, which opens nothing alone; `BlockStore(context, encryptedOnly = true)` rather keeps none.
 - If the app keeps anything else there, it must store it with `setShouldBackupToCloud(true)`: storing with it off deletes the app's cloud copy.
@@ -266,31 +314,49 @@ What [Google says of Block Store](https://developer.android.com/identity/block-s
 
 ### Huawei's phones
 
-`HuaweiDrive` keeps the half in the folder [HUAWEI Drive Kit](https://developer.huawei.com/consumer/en/doc/HMSCore-Guides/client-storing-data-0000001064744958) hides for each app (`applicationData`), in the person's own cloud. **It has not been tried on a phone yet**: it follows Huawei's guide and the libraries' own signatures, and that the folder comes back on a second phone is what the guide implies, not something seen. Drive Kit's last library, 5.2.0.300, is from 28 February 2023; the guide, last changed in September 2025, still gives it.
+`HuaweiDrive` keeps the half in the folder [HUAWEI Drive Kit](https://developer.huawei.com/consumer/en/doc/HMSCore-Guides/client-storing-data-0000001064744958) hides for each app (`applicationData`), in the person's own cloud. **It has not been tried on a phone yet**: it follows Huawei's guide and the libraries' own signatures, and that the folder comes back on a second phone is what the guide implies, not something seen. Drive Kit's last library, 5.2.0.300, is from 28 February 2023; the guide, last changed in September 2025, still gives it. [What a phone has to answer](docs/HUAWEI.md) is written down, in order.
 
 **The person has two moments of their own**, which Huawei shows in one go: they sign in with their HUAWEI ID, and they allow the app its folder. Show them from a button that says what for:
 
 ```kotlin
 private val huawei = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-    lifecycleScope.launch { if (HuaweiDrive.signedIn(result.data)) keys.open() }
+    lifecycleScope.launch { if (HuaweiDrive.signedIn(result.data)) keys.open(create = false) }
 }
 
 val keys = DirectKeys(context, url, user.id, if (HuaweiDrive.supported) HuaweiDrive(context) else null, headers = headers)
 allowButton.setOnClickListener { huawei.launch(HuaweiDrive.signInIntent(this)) }   // "Keep a copy of your key in your HUAWEI Drive"
 ```
 
-Ask before they sign in to your app, or right after: half B is only handed over in the five minutes that follow. If they say no, nothing breaks: the key works on that phone, `open()` answers `FAILED` for the cloud, and **the recovery code is the way** to the next one, so offer it there and then. If they take the permission back later in their HUAWEI ID, Huawei deletes the folder and the half in it.
+Ask before they sign in to your app, or right after: half B is only handed over in the five minutes that follow. If they say no, nothing breaks: the key works on that phone, the answer says `personal` `FAILED` and why (`personalProblem`), and **the recovery code is the way** to the next one, so offer it there and then. If they take the permission back later in their HUAWEI ID, Huawei deletes the folder and the half in it.
 
-What it needs: Android 10 (EMUI 10) with HMS Core; in AppGallery Connect, **Account Kit and Drive Kit** on in **Manage APIs**, the signing certificate's SHA-256 fingerprint, and the app's `agconnect-services.json` with its Gradle plugin; and Huawei's Maven repository (`https://developer.huawei.com/repo/`). Its guide also asks for Push Kit in the app, which Drive's library doesn't bring by itself, and for the app to show Drive's terms when they change: `agreement()` gives the page. An app for older phones too adds `tools:overrideLibrary="io.directkeys.huawei, com.huawei.drive.api"` to its manifest and asks `HuaweiDrive.supported` first. The countries are in [Huawei's list](https://developer.huawei.com/consumer/en/doc/HMSCore-Guides/support-regions-0000001050151041).
+| `personalProblem?.reason` | What to do |
+| --- | --- |
+| `REFUSED` | They said no, or weren't asked: the button above |
+| `TERMS` | Drive's own terms aren't accepted: [`agreement()`](clients/android/huawei/src/main/kotlin/io/directkeys/huawei/HuaweiDrive.kt) gives the page, or cloud.huawei.com |
+| `UNSUPPORTED` | Drive isn't offered in their HUAWEI ID's country: the recovery code |
+| `FULL` | Their Drive has no room |
+| `UNAVAILABLE`, `TIMEOUT`, `PENDING`, `SERVER` | Not now: it is tried again at the next start |
+| `FAILED` | Anything else, and most likely yours to fix: its message has the code that [Huawei's table](https://developer.huawei.com/consumer/en/doc/HMSCore-Guides/status-code-0000001050992633) explains (4035 is an app without Drive Kit on in AppGallery Connect) |
+
+What it needs: Android 10 (EMUI 10) with HMS Core; in AppGallery Connect, **Account Kit and Drive Kit** on in **Manage APIs**, the signing certificate's SHA-256 fingerprint, and the app's `agconnect-services.json` with its Gradle plugin; and Huawei's Maven repository (`https://developer.huawei.com/repo/`). Its guide also asks for Push Kit in the app, which Drive's library doesn't bring by itself, and for the app to show Drive's terms when they change. The rules it gives for R8 come with the module. An app for older phones too adds `tools:overrideLibrary="io.directkeys.huawei, com.huawei.drive.api"` to its manifest and asks `HuaweiDrive.supported` first. The countries are in [Huawei's list](https://developer.huawei.com/consumer/en/doc/HMSCore-Guides/support-regions-0000001050151041).
+
+**Your privacy policy has to say it**: Huawei asks that the app tell its people of the SDK, which sends it the device, the app, the account and the names and sizes of the files, and [keeps that on servers in China](https://developer.huawei.com/consumer/en/doc/HMSCore-Guides/sdk-privacy-statement-0000001670973180).
+
+Account Kit comes with it at 6.11.0.300, from May 2023, on purpose: the next version deprecates the access token, which is what Drive's library signs its calls with. A newer Account Kit or Push Kit in the app raises the libraries they share with Drive's. With Push Kit 6.13.0.302 every method and field they ask of each other is still there, read from the compiled classes; whether they get on is for a phone to say.
 
 ### The web
 
-A browser has no cloud of the person's for a page to keep a half in, so a web app opens the key with the recovery code. `direct-keys/client` is the same client in TypeScript; where the key stays between visits is yours to give, two functions (`DeviceStore`):
+A browser has no cloud of the person's for a page to keep a half in, so a web app opens the key with the recovery code. `direct-keys/client` is the same client in TypeScript; where the key stays between visits is yours to give, two functions, and a lock that all the page's tabs share:
 
 ```ts
-import { createKeys, httpKeys } from "direct-keys/client";
+import { createKeys, httpKeys, type DeviceStore } from "direct-keys/client";
 
-const keys = createKeys({ userId, server: httpKeys({ url: "https://api.example.com/keys", headers }), device: indexedDbStore(userId) });
+const device: DeviceStore = {
+  read: () => db.get("keys", userId),                                  // your IndexedDB
+  write: (text) => db.put("keys", text, userId),
+  alone: (work) => navigator.locks.request(`keys ${userId}`, work),    // or two tabs write over each other's key
+};
+const keys = createKeys({ userId, server: httpKeys({ url: "https://api.example.com/keys", headers }), device, personal: null });
 const r = await keys.restore(typedCode);
 ```
 
@@ -298,28 +364,33 @@ And [what was said above](#what-it-protects-from-and-what-it-doesnt) of pages: t
 
 ## What `open()` answers
 
-It never makes a key for an account that has one, and never ends a way back to it.
+It takes one thing, **`create`: whether a first key may be made**. Say false when the account has sealed data already: a server that lost its table looks exactly like a person's first day, and only your app can tell them apart. It never makes a key for an account that has one, nor for one whose cloud shows a half of one.
 
 | Answer | What happened | What to do |
 | --- | --- | --- |
-| `open` | The key is here: `how` says if it was already (`here`), was `created`, `restored` with both halves, `adopted`, or came from the `code` | Use it. If `code` is false, offer the recovery code. If `personal` is `failed`, there is no copy in the cloud now: offer the code all the more |
+| `open` | The key is here: `how` says if it was already (`here`), was `created`, `restored` with both halves, `adopted`, or came from the `code` | Use it. If `code` is false, offer the recovery code. If `personal` is `failed`, the cloud couldn't be read or written now (`personalProblem` says why): offer the code all the more |
 | `locked` | The account has a key and this phone can't open it alone | Ask for the recovery code, if `code`. Below, why |
-| `sign-in` | Both halves are there, and the session is older than five minutes | Sign in again, and call it again |
-| `later` | No network, a server that failed, too many tries | Call it again later. A phone that already has the key gets `open`, with `checked` false, instead |
+| `sign-in` | The server wants somebody who has signed in within five minutes, or this session ended | Sign in again, and call it again |
+| `later` | No network, a server that failed, too many tries; or another phone is making the account's first key this very minute (`under_way`) | Call it again later |
 | `empty` | The account has no key, and you said `create: false` | |
+
+**When the key was on this phone, that answer comes at once, before anybody is asked** (`checked` false), and brings a second one, `check`: the same call's, once the server and the cloud have spoken. Handle it like the first: it is what says that the account went on to another key, or that there is no recovery code. It goes on by itself if you don't wait for it, and the next start knows. When the server can't say anything, `check` is `open` again, with `problem`: `offline`, `unauthorized` (sign in again; the key works meanwhile), or `behind`.
+
+**`behind`: the server says less than this phone has seen it say.** A backup was put in its place. The key in use stays in use here, and `code` is false when the code the server has isn't the last one. If the right data comes back, that was all. If the backup is there to stay, and `checked` is false, it doesn't know this key: `takeBack(key)` makes it the account's again.
 
 | Why it is `locked` | |
 | --- | --- |
 | `no-half` | The cloud has nothing for this account: cleared, another cloud account, a phone set up as new. Or it is still on its way: try again in a while before giving up |
+| `given-up` | Its half is of a key that was given up: somebody started over. If it wasn't the person, [take it back](#rotating-starting-over-going-back) |
 | `other-half` | It has a half of a copy the server doesn't know: another person's cloud, or an old copy that came back |
-| `damaged-half` | It has one that was cut short or altered |
-| `no-store` | There is no such cloud here, or it can't be read now (nobody signed in to it) |
+| `damaged-half` | It has one that was cut short or altered, or couldn't be read |
+| `no-store` | There is no such cloud here, or it can't be read now: `personalProblem` says why |
 | `mismatch` | Both halves are here and the seal doesn't open: something on the server was changed. Look into it |
+| `lost` | The server says that the account has no key, and this cloud has a half of one: the server lost it, it is another server, or a phone never finished making the first. A phone that has the key puts it back by itself. Start over only if there is none |
 
-Two things to pass it when they are so:
+**Every answer brings `older`**: the account's other keys, the last one given up first. Each says whether this phone has it (`key`), until when the server can still bring it back (`until`), and with what: a half in this cloud (`openOlder()`), or its recovery code. Show it: after that date it is gone for good. Keep `key.id` beside what the key seals, and it says which one opens what; the id comes from the key, so it is the same on every phone.
 
-- **`create: false` if the account already has sealed data.** A server that lost its table looks exactly like a person's first day, and only your app can tell them apart.
-- **Keep `key.id` beside what the key seals.** After a start over it says which key opens what; the earlier ones this phone still has come in `older`.
+What isn't an answer is thrown, with a `reason`: `gone` (the account was deleted, and this session is from before that), `other_user` (the server's user id isn't the one the client was made with), `storage_failed` (the phone's own store can't be read or written now; no key was made in its place), or [a refusal of the server's](docs/API.md#errors).
 
 ## The recovery code
 
@@ -341,30 +412,34 @@ The code never leaves the phone. What goes to the server is the root key sealed 
 
 Offer it to everybody. Nothing can tell your app whether a person's cloud backup really happened.
 
-## Rotating, and starting over
+## Rotating, starting over, going back
 
-- `rotate()` makes new halves for the same key: nothing the app sealed changes. The old pair opens it for 30 more days.
-- `rotate(everywhere: true, now: true)` is for a cloud that was broken into. Every other copy is destroyed at once, in every cloud; what is left is the one just made and the code. The person's other phones put their own again when they next open the app. The person should take their cloud account back first.
-- `startOver()` is for when there is no phone, no half and no code left: another key takes the place of the account's. What the first one sealed stays sealed, so ask before. It needs a recent sign-in, and the server keeps the earlier key for 30 days: a half that turns up late still opens it (`openOlder()`), the code does too, and a phone that still has it can make it the account's again: `startOver(with: older)`.
-- `forget()` takes the key off the phone at a sign-out, and refuses when it would be the last way to it.
+- `rotate()` makes new halves for the same key: nothing the app sealed changes. The old pair opens it for 30 more days. One that fails isn't finished later behind your back: ask again.
+- `rotate(everywhere: true, now: true)` is for a cloud that was broken into. Every other copy is destroyed at once, whichever cloud its half is in, and so is what the server keeps of the older keys this phone has; what is left is the copy just made and the code. The new half may not have left the phone yet, so without a recovery code it is refused (`no_code`), unless you say that you know (`withoutCode`). The person's other phones put their own again when they next open the app. The person should take their cloud account back first.
+- `startOver()` is for when there is no phone, no half and no code left: a new key takes the place of the account's. What the first one sealed stays sealed, so ask before. It needs a recent sign-in, and the server keeps the earlier key for 30 days. Up to five of them: past that, the one that was the account's for the shortest time goes first, if it was for less than a day, and never the oldest; when none can go, starting over is refused (`too_many_keys`).
+- `takeBack(key)` goes back: it makes a key this phone has the account's again, then or later, and gives up the one in its place. The key is one of `older`; when its half or its code is what there is, `openOlder()` or `restore(code)` open it first. If it was somebody else who started over, the person takes their account back first, and signs every other session out: whoever still has one can start over again.
+- `forget()` takes the key off the phone at a sign-out, unless this phone is the last to have one. **Look at its answer**: it may have done nothing, and it names the keys that would be lost. A key given up counts as lost: the server only has it for a while.
 
 ## An app that has a key already
 
-`open(adopt: key)` makes a 32-byte key the app has on the phone the account's root key, as it is: an AES key, an X25519 private key. **Only a random one**: what the server keeps to recognize the key would let it guess one that came from a password. The first phone puts it there; the others find it is the account's already, whatever the age of their session, because the server's status lets a phone check it by itself. Pass it at every start while there are phones that may have it, with `create` false for an account that you know has one somewhere.
+`open(create: false, adopt: key)` makes a 32-byte key the app has on the phone the account's root key, as it is: an AES key, an X25519 private key. **Only a random one**: what the server and the person's cloud keep to recognize the key would let them guess one that came from a password. The first phone puts it there; the others find it is the account's already, whatever the age of their session, because a phone can tell by itself. Pass it at every start while there are phones that may have it, with `create` false for an account that you know has one somewhere.
 
-Then `key.bytes` is that key. New uses should take `key.derive("…")`. Any other way your app has to the key, a copy wrapped by a passkey say, ends in the same call. And if the account has another key that isn't the person's (a thief's, made with their session before they had one), `startOver` takes the app's own: `startOver(with: RootKey(bytes: key))`.
+Then `key.bytes` is that key. New uses should take `key.derive("…")`. Any other way your app has to the key, a copy wrapped by a passkey say, ends in the same call.
+
+If the account has another key, the app's own comes back in `older`, and stays on the phone with it. When that other one isn't the person's (a thief's, made with their session before they had one), `takeBack` puts the app's own in its place.
 
 ## What has been tried
 
-0.1.0, on 26 December 2026:
+0.1.0, on 27 December 2026:
 
 | Part | |
 | --- | --- |
-| Server, format, TypeScript client | The tests here on Node 24 and, all but the command line's, on Deno 2.9: in memory and on Postgres (PGlite), with the attacks and the power cuts. `node:crypto` opens the vectors by itself, from docs/FORMAT.md. On Bun 1.3, one flow of the built package. Not run on Workers, nor on a real Supabase project |
-| Swift | `swift test` on a Mac, 23 tests: the shared vectors, and the client against the real server. A 24th, starting over with the app's own key, came after that run and has only been type-checked. The iCloud Keychain needs a signed app, so nobody has seen a half reach a second device yet |
-| Android | Written with its tests, against the libraries' own signatures. **Not compiled yet**, so its tests haven't run |
-| Block Store | Not tried on a phone |
-| HUAWEI Drive | Not tried on a phone |
+| Server, format, TypeScript client | 152 tests on Node 24, and on Deno 2.9 all but seven (the examples', the command line's and the version's): memory and Postgres (PGlite), the attacks, the ways back, more than a thousand states a phone may start in, a power cut at each operation, 450 histories at random. `node:crypto` opens the vectors. The built package went through one whole flow on Bun 1.3, over HTTP. Not run on Workers, nor on a real Supabase project |
+| Swift | 36 tests on a Mac: the vectors, and the client against the real server. The iCloud Keychain takes a signed app, so no half has reached a second device yet |
+| Android | The three modules compile, and 53 tests pass on a computer's JVM: the vectors, the client against the real server, the store over a Keystore made up to fail, and each cloud's adapter without its service. An app with the three, minified by R8, builds. Nothing has run on a phone: the tests of the real Android Keystore are written ([`src/androidTest`](clients/android/src/androidTest)) and wait for one |
+| Block Store | Compiled against Google's library. Not tried on a phone |
+| HUAWEI Drive | Compiled against Huawei's libraries. Not tried on a phone |
+| An independent reading | One, by another agent, with a script for each thing it found; each is now a test ([test/ways-back.test.ts](test/ways-back.test.ts)) |
 | A cryptographer's review | Not done. [Where to look first](docs/FORMAT.md#for-whoever-reviews-this) |
 
 ## With an AI agent
@@ -382,7 +457,7 @@ Other agents can read the same file, or this README at `node_modules/direct-keys
 
 ```sh
 npm install
-npm test                    # the format, the server (memory and PGlite), the client, the attacks
+npm test                    # the format, the server (memory and PGlite), the client, the attacks, the ways back
 npm run typecheck
 npm run build
 npm run vectors             # writes vectors/v1.json again

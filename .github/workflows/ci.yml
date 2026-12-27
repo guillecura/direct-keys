@@ -23,7 +23,7 @@ jobs:
         with: { deno-version: v2.x }
       - run: deno install --no-lock             # the tests' dev dependencies (PGlite), from package.json
       - run: deno check --no-lock src/index.ts src/postgres.ts src/client.ts
-      - run: deno test --no-lock --no-check --allow-all test/vectors.test.ts test/server.test.ts test/client.test.ts test/attacks.test.ts test/postgres.test.ts
+      - run: deno test --no-lock --no-check --allow-all test/vectors.test.ts test/server.test.ts test/client.test.ts test/attacks.test.ts test/ways-back.test.ts test/postgres.test.ts
   swift:
     runs-on: macos-latest
     steps:
@@ -39,5 +39,5 @@ jobs:
         with: { distribution: temurin, java-version: "17", cache: gradle }
       - uses: actions/setup-node@v4
         with: { node-version: 24 }
-      # What JitPack runs (publishToMavenLocal), with the unit tests and the release build.
-      - run: cd clients/android && ./gradlew assembleRelease testDebugUnitTest publishToMavenLocal --console=plain
+      # What JitPack runs (publishToMavenLocal), with the unit tests and the release build; the tests for a phone only compile.
+      - run: cd clients/android && ./gradlew assembleRelease testDebugUnitTest compileDebugAndroidTestKotlin publishToMavenLocal --console=plain

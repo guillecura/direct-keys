@@ -5,19 +5,37 @@
  * Nobody signs in here: the session is `Authorization: Bearer <user id, percent-encoded>|<signed in at, ms>`. It must
  * never face anything but a test. Its clock starts at the machine's and moves when asked:
  *
- *   POST /test/advance?ms=…    GET /test/events    POST /test/delete?user=…    POST /test/down?on=1
- *   POST /test/lose            the next POST is done, and its answer never comes
+ *   POST /test/advance?ms=…              its clock moved on that much (0 to only ask), and what it says then
+ *   GET /test/events    POST /test/delete?user=…    POST /test/down?on=1
+ *   POST /test/move?on=1                 the API answers that it is elsewhere, and does answer there
+ *   POST /test/lose                      the next POST is done, and its answer never comes
+ *   POST /test/late, POST /test/land     the next POST isn't answered, nor done until it is told to land
+ *   POST /test/hold?user=…, POST /test/held, POST /test/free
+ *                                        that person's next GET is answered, and the answer waits to be freed; `held`
+ *                                        says when there is one waiting
+ *   POST /test/keep?user=…&as=…, POST /test/put?user=…&as=…
+ *                                        that person's record kept under a name, and put back: the database of another day
  */
 import { createServer } from "node:http";
-import { createKeyServer, memoryStore, type KeyEvent } from "../src/index.ts";
+import { createKeyServer, memoryStore, type KeyEvent, type KeyRecord } from "../src/index.ts";
 
 let ahead = 0;
 let down = false;
 let lose = false;
+let late = false;
+let moved = false;
+let landing: Request | null = null;
+const gate = () => {
+  let open = () => {};
+  return { passed: new Promise<void>((yes) => (open = yes)), open: () => open() };
+};
+let hold = { user: "", waiting: gate(), free: gate() };
 const now = () => Date.now() + ahead;
 const events: KeyEvent[] = [];
+const kept = new Map<string, KeyRecord | null>();
+const store = memoryStore();
 const server = createKeyServer({
-  store: memoryStore(),
+  store,
   now,
   audit: (e) => void events.push(e),
   authorize: (req) => {
@@ -34,20 +52,51 @@ const http = createServer(async (req, res) => {
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(body));
   };
-  if (url.pathname === "/test/advance") return say(200, { now: (ahead += Number(url.searchParams.get("ms"))) });
+  const asked = (name: string) => url.searchParams.get(name);
+  if (url.pathname === "/test/advance") {
+    ahead += Number(asked("ms"));
+    return say(200, { now: now() });
+  }
   if (url.pathname === "/test/events") return say(200, events);
-  if (url.pathname === "/test/delete") return say(200, { had: await server.deleteUser(url.searchParams.get("user")!) });
-  if (url.pathname === "/test/down") return say(200, { down: (down = url.searchParams.get("on") === "1") });
+  if (url.pathname === "/test/delete") return say(200, { had: await server.deleteUser(asked("user")!) });
+  if (url.pathname === "/test/down") return say(200, { down: (down = asked("on") === "1") });
   if (url.pathname === "/test/lose") return say(200, { lose: (lose = true) });
+  if (url.pathname === "/test/late") return say(200, { late: (late = true) });
+  if (url.pathname === "/test/land") return say(200, { status: landing && (await server.fetch(landing)).status });
+  if (url.pathname === "/test/hold") return say(200, { hold: (hold = { user: asked("user")!, waiting: gate(), free: gate() }).user });
+  if (url.pathname === "/test/held") return say(200, { held: await hold.waiting.passed });
+  if (url.pathname === "/test/free") return say(200, { free: hold.free.open() });
+  if (url.pathname === "/test/move") return say(200, { moved: (moved = asked("on") === "1") });
+  if (url.pathname === "/test/keep" || url.pathname === "/test/put") {
+    const [user, name] = [asked("user")!, `${asked("user")} ${asked("as")}`];
+    const there = await store.read(user);
+    if (url.pathname === "/test/keep") kept.set(name, there?.record ?? null);
+    else if (kept.get(name)) await store.write(user, kept.get(name)!, there?.rev ?? null);
+    else if (there) await store.remove(user, there.rev);
+    return say(200, {});
+  }
   if (down) return say(503, { error: "down" });
-  const answer = await server.fetch(new Request(url, {
+  if (url.pathname.startsWith("/elsewhere/")) url.pathname = url.pathname.slice("/elsewhere".length);
+  else if (moved) return void res.writeHead(308, { location: `/elsewhere${url.pathname}` }).end();
+  const request = new Request(url, {
     method: req.method,
     headers: Object.entries(req.headers).filter((h): h is [string, string] => typeof h[1] === "string"),
     body: req.method === "GET" ? undefined : Buffer.concat(chunks),
-  }));
+  });
+  if (late && req.method === "POST") {
+    late = false;
+    landing = request;
+    return void req.socket.destroy();
+  }
+  const answer = await server.fetch(request);
   if (lose && req.method === "POST") {
     lose = false;
     return void req.socket.destroy();
+  }
+  if (hold.user && req.method === "GET" && req.headers.authorization?.startsWith(`Bearer ${hold.user}|`)) {
+    hold.user = "";
+    hold.waiting.open();
+    await hold.free.passed;
   }
   res.writeHead(answer.status, Object.fromEntries(answer.headers));
   res.end(Buffer.from(await answer.arrayBuffer()));

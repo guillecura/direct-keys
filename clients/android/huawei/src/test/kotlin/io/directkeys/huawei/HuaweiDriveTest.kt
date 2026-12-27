@@ -1,5 +1,7 @@
 package io.directkeys.huawei
 
+import com.huawei.hms.common.ApiException
+import com.huawei.hms.support.api.client.Status
 import io.directkeys.PersonalEntry
 import io.directkeys.PersonalStoreException
 import io.directkeys.PersonalStoreException.Reason
@@ -56,6 +58,42 @@ class HuaweiDriveTest {
         assertEquals(listOf(PersonalEntry("one", "the only one")), store.list("ana"))
         store.remove("ana", "one")
         assertTrue(folder.files.isEmpty())
+    }
+
+    /** Drive's 404 4042, "data becomes unavailable", or a file that another phone took away between the list and the read. */
+    @Test fun aFileThatCantBeReadHidesNoneOfTheOthers() = runBlocking<Unit> {
+        val folder = object : Folder by InMemory() {
+            var broken = setOf("f1")
+            override suspend fun files() = listOf(Folder.Kept("f1", "direct-keys.ana.old.txt", 120), Folder.Kept("f2", "direct-keys.ana.good.txt", 120))
+            override suspend fun read(file: Folder.Kept): ByteArray =
+                if (file.id in broken) throw DriveAnswer.exception(404, """{"error":{"code":404,"errorDetail":[{"errorCode":"21004042"}]}}""") else "the good half".toByteArray()
+        }
+        assertEquals(listOf(PersonalEntry("old", ""), PersonalEntry("good", "the good half")), HuaweiDrive(folder).list("ana"))
+        folder.broken = setOf("f1", "f2")
+        val error = runCatching { HuaweiDrive(folder).list("ana") }.exceptionOrNull() as PersonalStoreException
+        assertEquals("none of them read is not having looked", "HUAWEI Drive answered 404 (4042)", error.message)
+    }
+
+    @Test fun whatDriveSaysNoToIsToldApart() {
+        fun body(code: String) = """{ "error": { "code": 403, "description": "no", "errorDetail": [ { "reason": "NO", "domain": "global", "errorCode": "$code", "description": "no" } ] } }"""
+        val said = mapOf(
+            "21004033" to Reason.TERMS, "21004032" to Reason.UNSUPPORTED, "21004039" to Reason.FULL, "21004031" to Reason.UNAVAILABLE, "21004035" to Reason.FAILED, "4036" to Reason.FAILED,
+        )
+        for ((code, reason) in said) {
+            val e = DriveAnswer.exception(403, body(code))
+            assertEquals(code, reason, e.reason)
+            assertEquals("HUAWEI Drive answered 403 (${code.takeLast(4)})", e.message)
+        }
+        for ((status, reason) in mapOf(401 to Reason.REFUSED, 403 to Reason.FAILED, 404 to Reason.FAILED, 429 to Reason.UNAVAILABLE, 500 to Reason.UNAVAILABLE)) {
+            for (none in listOf(null, "", "<html>", "{}")) assertEquals("$status", reason, DriveAnswer.exception(status, none).reason)
+        }
+        assertTrue(DriveAnswer.isNoFolder(404, 4041) && DriveAnswer.isNoFolder(400, 4009))
+        assertTrue(!DriveAnswer.isNoFolder(403, 4033) && !DriveAnswer.isNoFolder(400, 4001))
+    }
+
+    @Test fun aSignInThatNeedsThePersonIsToldFromOneThatCouldntBeAsked() {
+        assertEquals(Reason.REFUSED, HuaweiId.failure(ApiException(Status(2002))).reason)
+        for (e in listOf(ApiException(Status(2005)), ApiException(Status(907135702)), IllegalStateException("no HMS Core"), null)) assertEquals("$e", Reason.UNAVAILABLE, HuaweiId.failure(e).reason)
     }
 
     @Test fun nobodySignedInIsSaidNeverAnEmptyFolder() = runBlocking<Unit> {

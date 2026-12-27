@@ -20,12 +20,13 @@ import io.directkeys.PersonalStoreException.Reason
  * Unlike Block Store and the iCloud Keychain, the person has to say yes, in two moments that Huawei shows in one go
  * ([signInIntent]): they sign in with their HUAWEI ID, and they allow the app its folder. Until they do, or if they say
  * no, every call here throws `REFUSED`, `open()` says so (`FAILED` for the cloud, or `Locked` with `NO_STORE` on a new
- * phone), and the recovery code is the way.
+ * phone, with the reason in `personalProblem`), and the recovery code is the way. `TERMS` is for Drive's own terms, which
+ * [agreement] gives the page of; `UNSUPPORTED` for a country it isn't offered in; `FULL` for a Drive with no room.
  *
  * ```kotlin
  * // In an activity, once: a button that says what it is for.
  * private val huawei = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
- *     lifecycleScope.launch { if (HuaweiDrive.signedIn(result.data)) keys.open() }
+ *     lifecycleScope.launch { if (HuaweiDrive.signedIn(result.data)) keys.open(create = false) }
  * }
  * huawei.launch(HuaweiDrive.signInIntent(this))
  * ```
@@ -40,16 +41,27 @@ class HuaweiDrive internal constructor(private val folder: Folder) : PersonalSto
 
     override suspend fun list(account: String): List<PersonalEntry> {
         val prefix = prefix(account)
-        return folder.files()
-            .filter { it.name.startsWith(prefix) && it.name.endsWith(SUFFIX) }
-            .map { PersonalEntry(it.name.removePrefix(prefix).removeSuffix(SUFFIX), String(folder.read(it), Charsets.UTF_8)) }
-            // Drive takes two files with one name: an upload sent twice is one half.
-            .distinct()
+        val mine = folder.files().filter { it.name.startsWith(prefix) && it.name.endsWith(SUFFIX) }
+        val failures = mutableListOf<PersonalStoreException>()
+        val entries = mine.map { file ->
+            val text = try {
+                String(folder.read(file), Charsets.UTF_8)
+            } catch (e: PersonalStoreException) {
+                // Said to be there and damaged, so it hides none of the others.
+                failures += e
+                ""
+            }
+            PersonalEntry(file.name.removePrefix(prefix).removeSuffix(SUFFIX), text)
+        }
+        // None of them could be read: that is not having looked, and never "damaged".
+        if (failures.isNotEmpty() && failures.size == mine.size) throw failures.first()
+        // Drive takes two files with one name: an upload sent twice is one half.
+        return entries.distinct()
     }
 
     override suspend fun add(account: String, entry: PersonalEntry) {
-        val there = list(account).filter { it.id == entry.id }
-        if (entry in there) return
+        val there = folder.files().filter { it.name == prefix(account) + entry.id + SUFFIX }
+        if (there.any { String(folder.read(it), Charsets.UTF_8) == entry.text }) return
         if (there.isNotEmpty()) throw PersonalStoreException(Reason.FAILED, "another file has that name")
         folder.create(prefix(account) + entry.id + SUFFIX, entry.text.toByteArray(Charsets.UTF_8))
     }
@@ -59,8 +71,8 @@ class HuaweiDrive internal constructor(private val folder: Folder) : PersonalSto
     }
 
     /**
-     * Huawei asks an app to look whether the person has to accept a new version of Drive's terms: the page to open in
-     * the browser when they do, null when they don't. Throws when nobody is signed in.
+     * Huawei asks an app to look whether the person has to accept Drive's terms, or a new version of them: the page to open
+     * in the browser when they do, null when they don't. Throws when nobody is signed in.
      */
     suspend fun agreement(): Uri? = folder.agreement()?.let(Uri::parse)?.takeIf { it.scheme == "https" }
 

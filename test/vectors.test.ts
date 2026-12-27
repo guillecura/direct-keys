@@ -7,7 +7,7 @@ import { fromB64url, utf8, type Bytes } from "../src/bytes.ts";
 import { readCode } from "../src/code.ts";
 import { hkdf, openBox, sealBox } from "../src/crypto.ts";
 import { openWithCode, openWithHalves, readHalf } from "../src/format.ts";
-import { copyStep, step, strays, type HalvesSeen, type Seen } from "../src/rules.ts";
+import { copyStep, step, strays, underWay, type HalvesSeen, type Seen } from "../src/rules.ts";
 
 const file = readFileSync(FILE, "utf8");
 const v = JSON.parse(file);
@@ -70,8 +70,12 @@ test("node:crypto, following docs/FORMAT.md alone, opens the copies and the code
     assert.equal(c.code.replaceAll("-", ""), c.symbols + check);
   }
   const r = v.root;
-  const rootProof = derive(Buffer.from(r.root, "hex"), context("proof/root", r.userId, r.keyId));
-  assert.deepEqual([rootProof.toString("base64url"), sha256(rootProof).toString("base64url")], [r.rootProof, r.rootCheck]);
+  const rootProof = (userId: string) => derive(Buffer.from(r.root, "hex"), context("proof/root", userId));
+  // The key's id is what its proof gives: sixteen bytes of a hash of it.
+  const id = (userId: string) => sha256(rootProof(userId)).subarray(0, 16).toString("base64url");
+  assert.deepEqual([rootProof(r.userId).toString("base64url"), id(r.userId)], [r.rootProof, r.keyId]);
+  for (const other of r.others) assert.equal(id(other.userId), other.keyId);
+  for (const c of [...v.copies, ...v.codes]) assert.equal(c.keyId, id(c.userId));
   for (const k of r.appKeys) assert.equal(derive(Buffer.from(r.root, "hex"), context("app", k.name)).toString("hex"), k.key);
   for (const a of v.accounts) assert.equal(sha256(context("account", a.namespace, a.userId)).subarray(0, 16).toString("base64url"), a.tag);
 });
@@ -109,7 +113,8 @@ test("codes as people type them, and the entries of a cloud, whole or damaged", 
 test("the rules decide what the table in rules.ts says", () => {
   for (const c of v.steps as (Seen & { name: string; then: unknown })[]) assert.deepEqual(step(c), c.then, c.name);
   for (const c of v.copySteps as { name: string; halves: HalvesSeen; copies: { id: string; endsAt: number | null }[]; now: number; then: string }[]) assert.equal(copyStep(c), c.then, c.name);
-  for (const c of v.strays) assert.deepEqual(strays(c.halves, c.known, c.now), c.then, c.name);
+  for (const c of v.strays) assert.deepEqual(strays(c.halves, c.copies, c.ended), c.then, c.name);
+  for (const c of v.underWay) assert.equal(underWay(c.madeAt, c.now), c.then, String(c.now - c.madeAt));
 });
 
 test("base64url is read one way only: no padding, no other alphabet, no spare bits", () => {

@@ -3,7 +3,8 @@ import Foundation
 
 /// The root key on this device.
 public struct RootKey: Identifiable, Sendable {
-    /// Keep it beside what the key seals: after a start over, it says which key opens what.
+    /// Keep it beside what the key seals: after a start over, it says which key opens what. It comes from the key, so it
+    /// is the same on every device. Empty for one the app made itself (`init(bytes:)`), which has no account yet.
     public let id: String
     let root: Data
 
@@ -12,10 +13,10 @@ public struct RootKey: Identifiable, Sendable {
         self.root = root
     }
 
-    /// The app's own key, 32 random bytes, to start over with (`startOver(with:)`).
+    /// The app's own key, 32 random bytes, to make it the account's (`takeBack(_:)`).
     public init(bytes: Data) {
         precondition(bytes.count == Format.keyBytes, "a root key is 32 bytes")
-        self.init(id: "", root: bytes)
+        self.init(id: "", root: Data(bytes))
     }
 
     /// The 32 bytes. An app that brought its own key (`adopt`) uses them as they are; a new one takes `derive`.
@@ -25,36 +26,78 @@ public struct RootKey: Identifiable, Sendable {
     public func derive(_ name: String) -> SymmetricKey { SymmetricKey(data: Format.appKey(root, name: name)) }
 }
 
+extension RootKey: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    /// Without the key, so one in a log shows nobody's.
+    public var description: String { "RootKey(id: \(id))" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: ["id": id]) }
+}
+
+/// A key that isn't the account's, or isn't any more: one it had before somebody started over, or the app's own, when the
+/// account has another.
+public struct OlderKey: Identifiable, Sendable {
+    public let id: String
+    /// The key itself, when this device has it: to open what it sealed, or to make it the account's again (`takeBack`).
+    public let key: RootKey?
+    /// Until when the server can still bring it back (milliseconds since 1970, its clock): after that it is gone for good.
+    /// Nil when it can't, or wasn't asked. With `key` here and no `until`, this device may be the only place that has it.
+    public let until: Int?
+    /// Its half is in this cloud: `openOlder()` opens it.
+    public let half: Bool
+    /// It has a recovery code: `restore(code:)` opens it.
+    public let code: Bool
+}
+
 /// Why the account's key can't be opened on this device by itself.
 public enum LockedReason: String, Sendable {
     /// The person's cloud has no half for this account: cleared, another cloud account, or still on its way (the
     /// iCloud Keychain can take a while on a new device).
     case noHalf = "no-half"
+    /// Its half is of a key that was given up: somebody started over. `openOlder()` opens that one, and `takeBack` makes
+    /// it the account's again.
+    case givenUp = "given-up"
     /// It has one, of a copy the server doesn't have: another account's cloud, or an old copy restored. It is left as
     /// it is.
     case otherHalf = "other-half"
     /// It has one that can't be read: cut short, or altered. It is left as it is.
     case damagedHalf = "damaged-half"
-    /// There is no such cloud here, or it can't be used now.
+    /// There is no such cloud here, or it can't be used now (`personalProblem`).
     case noStore = "no-store"
     /// Both halves are here and the seal doesn't open, or opens another key: something on the server was changed.
     case mismatch
+    /// The server says that the account has no key, and this cloud has a half of one: the server lost it, or it is another
+    /// server's. A device that has the key puts it back by itself; start over only if there is none.
+    case lost
 }
 
-/// What `open()`, `restore(code:)` and `startOver()` give back.
+/// What `open()`, `restore(code:)`, `startOver()`, `takeBack(_:)` and `openOlder()` give back.
 public enum Opened: Sendable {
     case open(OpenKey)
-    /// The account has a key this device can't open by itself: the recovery code opens it, if `code`.
-    case locked(LockedReason, code: Bool, older: [RootKey])
-    /// The other half is handed only to who signed in minutes ago: sign in again, then the same call.
-    case signIn(older: [RootKey])
-    /// Not now, and nothing was changed: no network, a server that failed, too many tries (`retryAfter`, seconds).
-    case later(reason: String, retryAfter: TimeInterval?, older: [RootKey])
+    /// The account has a key this device can't open by itself.
+    case locked(LockedKey)
+    /// The server wants somebody who has just signed in, or any session at all: sign in again, then the same call.
+    case signIn(older: [OlderKey])
+    /// Not now: no network, a server that failed, too many tries (`retryAfter`, seconds), or another device that is making
+    /// the account's first key right now (`under_way`). A start over may still have got there; this device has its key if so.
+    case later(reason: String, retryAfter: TimeInterval?, older: [OlderKey])
     /// The account has no key, and it was told not to make one.
-    case empty
+    case empty(older: [OlderKey])
 
     /// The key, when it is open.
     public var key: RootKey? { if case .open(let open) = self { open.key } else { nil } }
+
+    /// The account's other keys: those here, and those that can still be brought back. The last one given up comes first.
+    public var older: [OlderKey] {
+        switch self {
+        case .open(let open): open.older
+        case .locked(let locked): locked.older
+        case .signIn(let older), .later(_, _, let older), .empty(let older): older
+        }
+    }
+
+    /// When the key was on this device, it is handed over at once and the server and the cloud are asked meanwhile: this
+    /// is what they say, as another answer. It goes on whether or not it is waited for, and throws as `open()` does.
+    public var check: Task<Opened, any Error>? { if case .open(let open) = self { open.check } else { nil } }
 }
 
 public struct OpenKey: Sendable {
@@ -76,21 +119,51 @@ public struct OpenKey: Sendable {
         case kept
         /// One was put there now.
         case added
-        /// It couldn't be read or written, or wasn't looked at, now.
+        /// It couldn't be read or written now (`personalProblem`).
         case failed
+        /// It wasn't looked at.
+        case unknown
         /// There is no such cloud.
         case none
     }
 
     public let key: RootKey
     public let how: How
-    /// False when the server couldn't be read: the key this device has, as it is.
+    /// The server says that this is the account's key. False when it wasn't asked yet (`check`) or couldn't be (`problem`).
     public let checked: Bool
+    /// What is wrong on the server's side, when something is: `offline`, `unauthorized` (sign in again; the key works
+    /// meanwhile), any other reason why it couldn't be asked, or `behind`: it says less than this device has seen it say,
+    /// so a backup was put in its place. With `checked` false, that backup doesn't know this key: `takeBack(key)` makes it
+    /// the account's again.
+    public let problem: String?
     public let personal: Personal
-    /// Whether the account has a recovery code. Nil when the server couldn't be read.
+    /// Why `personal` is `failed`: what the cloud threw (a `KeychainFailure`), `PersonalStoreProblem.timeout` when it
+    /// didn't answer, `.pending` when it took the half and doesn't show it yet, or a `DirectKeysError` of the server's.
+    public let personalProblem: (any Error)?
+    /// Whether the account's key has a recovery code: offer one when false. Nil when nobody knows.
     public let code: Bool?
-    /// Keys given up that this device still has, to open what they sealed.
-    public let older: [RootKey]
+    public let older: [OlderKey]
+    /// See `Opened.check`.
+    public let check: Task<Opened, any Error>?
+}
+
+public struct LockedKey: Sendable {
+    public let why: LockedReason
+    /// `behind`, as in `OpenKey`.
+    public let problem: String?
+    /// With `noStore`: why the cloud can't be used, as in `OpenKey`.
+    public let personalProblem: (any Error)?
+    /// A recovery code opens one of the account's keys: its own, or one in `older`. Ask for it.
+    public let code: Bool
+    public let older: [OlderKey]
+}
+
+/// What `forget()` did.
+public enum Forgotten: Equatable, Sendable {
+    case done
+    /// Nothing: this device would have been the last to have these keys, by their ids. None in the list when the server or
+    /// the cloud couldn't be asked.
+    case kept(last: [String])
 }
 
 /// What the server has of an account: which copies, and where their halves are; never a half.
@@ -103,7 +176,10 @@ public struct Status: Decodable, Hashable, Sendable {
         public let place: String
         /// Milliseconds since 1970, like every time here.
         public let createdAt: Int
+        /// When its half was last handed over.
         public let releasedAt: Int?
+        /// When a device last said that its half is in its cloud, and good.
+        public let usedAt: Int?
         public let endsAt: Int?
     }
 
@@ -116,8 +192,9 @@ public struct Status: Decodable, Hashable, Sendable {
     public struct Key: Decodable, Hashable, Sendable {
         public let keyId: String
         public let version: Int
-        let check: String
         public let createdAt: Int
+        /// When it last became the account's.
+        public let since: Int
         public let endsAt: Int?
         public let copies: [Copy]
         public let code: Code?
@@ -126,23 +203,29 @@ public struct Status: Decodable, Hashable, Sendable {
     public let userId: String
     /// The server's clock, which `endsAt` is to be read against.
     public let now: Int
+    /// Counts the changes to the account's keys: lower than a device has seen, and the server went back in time.
+    public let change: Int
     /// The account's key; nil when it has none.
     public let key: Key?
     /// Keys the person gave up, until each one's `endsAt`.
     public let givenUp: [Key]
+    /// The copies it had and destroyed, by their ids (the last 64): what is left of these in a cloud opens nothing.
+    public let ended: [String]
 
     var keys: [Key] { (key.map { [$0] } ?? []) + givenUp }
 
-    enum CodingKeys: String, CodingKey { case userId, now, key, givenUp }
+    enum CodingKeys: String, CodingKey { case userId, now, change, key, givenUp, ended }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         userId = try c.decode(String.self, forKey: .userId)
         now = try c.decode(Int.self, forKey: .now)
+        change = try c.decode(Int.self, forKey: .change)
         // Said, and null: an answer that leaves it out is no answer, and is never read as "no key".
         guard c.contains(.key) else { throw DecodingError.keyNotFound(CodingKeys.key, .init(codingPath: c.codingPath, debugDescription: "no key field")) }
         key = try c.decodeIfPresent(Key.self, forKey: .key)
         givenUp = try c.decode([Key].self, forKey: .givenUp)
+        ended = try c.decode([String].self, forKey: .ended)
         for k in (key.map { [$0] } ?? []) + givenUp where !k.isWhole {
             throw DecodingError.dataCorruptedError(forKey: .key, in: c, debugDescription: "not a direct-keys key")
         }
@@ -151,7 +234,7 @@ public struct Status: Decodable, Hashable, Sendable {
 
 extension Status.Key {
     var isWhole: Bool {
-        Format.isId(keyId) && version > 0 && Data(base64URL: check, count: 32) != nil
+        Format.isId(keyId) && version > 0
             && copies.allSatisfy { Format.isId($0.id) && $0.version > 0 && Data(base64URL: $0.check, count: 32) != nil }
             && (code.map { Format.isId($0.id) && $0.version > 0 } ?? true)
     }
@@ -159,7 +242,7 @@ extension Status.Key {
 
 /// Why a call didn't go through: the server's `{"error": "<reason>"}` with its HTTP status, or one of the client's own
 /// (status 0): `offline`, `bad_response`, `other_user`, `no_key`, `no_code`, `code_incomplete`, `code_symbol`,
-/// `code_typo`, `code_wrong`, `personal_failed`, `storage_failed`, `mismatch`.
+/// `code_typo`, `code_wrong`, `personal_failed`, `storage_failed`, `not_deleted`.
 public struct DirectKeysError: Error, Hashable, LocalizedError, Sendable {
     public let reason: String
     public let status: Int

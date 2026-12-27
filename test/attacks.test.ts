@@ -7,9 +7,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { b64url, fromB64url, type Bytes } from "../src/bytes.ts";
 import { memoryDevice, memoryPersonal } from "../src/client.ts";
-import { accountTag, halfProof, newKey, openWithCode, openWithHalves, readHalf, writeHalf } from "../src/format.ts";
+import {
+  accountTag, halfProof, newId, newKey, openWithCode, openWithHalves, readHalf, rootProof, sealWithCode, sealWithHalves, writeHalf,
+} from "../src/format.ts";
 import { memoryStore, type KeyStore } from "../src/index.ts";
-import { ANA, bearer, DAY, LEO, MINUTE, opened, root, T0, world, type Device } from "./helpers.ts";
+import { ANA, bearer, DAY, LEO, MINUTE, olderHere, opened, root, T0, world, type Device } from "./helpers.ts";
 
 type World = ReturnType<typeof world>;
 type Cloud = ReturnType<typeof memoryPersonal>;
@@ -27,7 +29,7 @@ function lying(w: World, path: string, change: (body: Json) => Json) {
 }
 
 const locked = async (d: Device) => {
-  const r = await d.keys.open();
+  const r = await d.open();
   assert.equal(r.state, "locked", JSON.stringify(r));
   return r.state === "locked" ? r.why : null;
 };
@@ -35,7 +37,7 @@ const locked = async (d: Device) => {
 async function start(userId = ANA) {
   const w = world();
   const phone = w.device({ userId });
-  const key = root(await phone.keys.open());
+  const key = root(await phone.open());
   const draft = await phone.keys.newCode();
   await draft.save();
   return { w, phone, key, code: draft.code, cloud: phone.personal as Cloud };
@@ -61,7 +63,7 @@ test("the wrong half: each of them alone, or another in its place, opens nothing
 test("a swapped user: one person's copy handed to another, by the server or in the database, opens nothing", async () => {
   const w = world();
   const [ana, leo] = [w.device(), w.device({ userId: LEO })];
-  const [a, l] = [root(await ana.keys.open()), root(await leo.keys.open())];
+  const [a, l] = [root(await ana.open()), root(await leo.open())];
   const theirs = (await record(w, LEO)).keys[0]!.copies[0]!;
   const undo = lying(w, "/release", (b) => ({ ...b, copies: b.copies.map((c: Json) => ({ ...c, half: theirs.half, sealed: theirs.sealed })) }));
   assert.equal(await locked(w.device({ personal: ana.personal })), "mismatch");
@@ -81,8 +83,8 @@ test("a swapped user: one person's copy handed to another, by the server or in t
   const back2 = await w.store.read(LEO);
   await w.store.write(ANA, ra.record, back!.rev);
   await w.store.write(LEO, rl.record, back2!.rev);
-  assert.equal(root(await w.device({ personal: ana.personal }).keys.open()), a);
-  assert.equal(root(await w.device({ userId: LEO, personal: leo.personal }).keys.open()), l);
+  assert.equal(root(await w.device({ personal: ana.personal }).open()), a);
+  assert.equal(root(await w.device({ userId: LEO, personal: leo.personal }).open()), l);
 });
 
 test("an old version: an earlier copy under a newer one's name, or its number changed, opens nothing", async () => {
@@ -99,7 +101,7 @@ test("an old version: an earlier copy under a newer one's name, or its number ch
   const undo2 = lying(w, "", (b) => ({ ...b, key: { ...b.key, copies: b.key.copies.map((c: Json) => ({ ...c, version: 1 })) } }));
   assert.equal(await locked(w.device({ personal: onlyNew })), "other-half");
   undo2();
-  assert.equal(root(await w.device({ personal: onlyNew }).keys.open()), key);
+  assert.equal(root(await w.device({ personal: onlyNew }).open()), key);
 });
 
 test("a tampered seal or half B, any bit of any byte: refused, the cloud untouched, and the code still opens it", async () => {
@@ -130,11 +132,11 @@ test("a server that keeps something else than the copy it was given is found out
   const undo = lying(w, "/copies", (b) => ({ ...b, copy: { ...b.copy, half: b64url(newKey()) } }));
   const undo2 = lying(w, "/key", (b) => ({ ...b, copy: { ...b.copy, sealed: b.copy.sealed.slice(0, -2) + "AA" } }));
   const phone = w.device();
-  assert.equal((await phone.keys.open()).state, "later", "no key is handed out that nobody could bring back");
+  assert.equal((await phone.open()).state, "later", "no key is handed out that nobody could bring back");
   undo2();
-  assert.equal(opened(await phone.keys.open()).personal, "failed", "and a copy that doesn't open isn't said to be one");
+  assert.equal(opened(await phone.open()).personal, "failed", "and a copy that doesn't open isn't said to be one");
   undo();
-  assert.equal(opened(await phone.keys.open()).personal, "kept");
+  assert.equal(opened(await phone.open()).personal, "kept");
 });
 
 test("replay: a request seen once and sent again brings back no old copy, no old code, no old key", async () => {
@@ -153,7 +155,7 @@ test("replay: a request seen once and sent again brings back no old copy, no old
   assert.equal(JSON.stringify(await record(w)), settledRecord);
   await assert.rejects(w.device({ personal: null }).keys.restore(code), { reason: "code_wrong" });
   // A release sent again within the five minutes is the same release; after them, nothing.
-  await w.device({ personal: phone.personal }).keys.open();
+  await w.device({ personal: phone.personal }).open();
   const release = seen().at(-1)!;
   assert.equal(release.path, "/release");
   assert.equal((await w.send(phone.session, "POST", "/release", release.body)).status, 200);
@@ -184,10 +186,10 @@ test("a stolen session, fresh, without the cloud: nothing to open, nothing it ca
   // The worst it can do: start over, with a key of its own. The person is told, and goes back to theirs.
   opened(await thief.keys.startOver());
   assert.equal(w.events.at(-1)!.type, "replaced");
-  const r = await phone.keys.open();
+  const r = await phone.open();
   assert.ok(r.state === "locked" && r.older.length === 1);
-  assert.equal(root(await phone.keys.startOver(r.older[0])), key);
-  assert.equal(root(await w.device({ personal: cloud }).keys.open()), key);
+  assert.equal(root(await phone.keys.takeBack(r.older[0]!.key!)), key);
+  assert.equal(root(await w.device({ personal: cloud }).open()), key);
   assert.equal(root(await w.device({ personal: null }).keys.restore(code)), key);
 });
 
@@ -201,7 +203,7 @@ test("the person's cloud in somebody else's hands: without a session it opens no
   const other = await (await w.send({ userId: LEO, signedInAt: T0 }, "POST", "/release", ask)).json();
   assert.equal(other.copies[0].half, null);
   // What the README says plainly: both together are enough.
-  assert.equal(root(await w.device({ personal: cloud }).keys.open()), key);
+  assert.equal(root(await w.device({ personal: cloud }).open()), key);
 });
 
 test("a cloud somebody else writes in: a forged half with the right names is told from the real one", async () => {
@@ -211,35 +213,69 @@ test("a cloud somebody else writes in: a forged half with the right names is tol
   cloud.entries.set(name, await writeHalf({ ...real, personal: newKey() }));
   assert.equal(await locked(w.device({ personal: cloud })), "other-half");
   assert.ok(!w.events.some((e) => e.type === "refused"), "the device sees it by itself, and asks for nothing");
-  assert.equal(opened(await phone.keys.open()).personal, "added", "and the phone with the key doesn't count on it");
-  assert.equal(root(await w.device({ personal: cloud }).keys.open()), key);
+  assert.equal(opened(await phone.open()).personal, "added", "and the phone with the key doesn't count on it");
+  assert.equal(root(await w.device({ personal: cloud }).open()), key);
 });
 
 test("a server that says there is no key: a phone that has it puts it back, and a new one never touches what is in the cloud", async () => {
   const { w, phone, cloud, key } = await start();
+  w.clock.now += DAY;
+  phone.signIn();
   const before = new Map(cloud.entries);
   const undo = lying(w, "", (b) => ({ ...b, key: null, givenUp: [] }));
-  // The phone with the key offers it again; the server, which has it, says so.
-  for (let i = 0; i < 4; i += 1) assert.equal(root(await phone.keys.open()), key);
   const next = w.device({ personal: cloud });
-  for (let i = 0; i < 4; i += 1) assert.equal((await next.keys.open()).state, "later");
+  assert.equal(await locked(next), "lost", "the half in the cloud says that there was one: no key is made in its place");
+  // The phone with the key offers it again; the server, which has it, says so. While its half is on the way, a new phone waits.
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal(root(await phone.open()), key);
+    assert.equal((await next.open()).state, "later");
+  }
+  // Nor with nothing in the cloud, where it would look like a first day: the server refuses what it says it wants.
+  const bare = w.device();
+  for (let i = 0; i < 4; i += 1) assert.equal((await bare.open()).state, "later");
   for (const [k, v] of before) assert.equal(cloud.entries.get(k), v);
-  assert.equal(cloud.entries.size, 3, "one half under way for each, however many times they try");
+  assert.equal(cloud.entries.size, 2, "one half under way, however many times it tries");
   undo();
-  assert.equal(root(await phone.keys.open()), key);
-  assert.equal(root(await next.keys.open()), key, "the key it was making was never handed out, and gives way");
-  assert.equal(cloud.entries.size, 1);
+  assert.equal(root(await phone.open()), key);
+  assert.equal(root(await next.open()), key);
+  assert.equal(await locked(bare), "no-half", "the key it was making was never handed out, and gives way");
+  assert.equal(cloud.entries.size, 2, "the half it was putting there opens nothing, and does no harm");
   assert.equal((await w.server.status(ANA)).givenUp.length, 0);
 });
 
-test("a server that names another key under the account's id doesn't make a device take one for the other", async () => {
-  const { w, phone, key } = await start();
-  const undo = lying(w, "", (b) => ({ ...b, key: { ...b.key, check: b64url(newKey()) } }));
-  const r = await phone.keys.open();
+test("a server that names another key doesn't make a device take one for the other: a key's id comes from the key", async () => {
+  const { w, phone, cloud, key } = await start();
+  const undo = lying(w, "", (b) => ({ ...b, key: { ...b.key, keyId: newId() } }));
+  const r = await phone.open();
   assert.equal(r.state, "locked");
-  assert.deepEqual("older" in r && r.older.map((k) => Buffer.from(k.bytes).toString("hex")), [key], "what it has, it still has");
+  assert.deepEqual(olderHere(r), [key], "what it has, it still has");
+  assert.equal(await locked(w.device({ personal: cloud })), "other-half", "and a half is only for the key it names");
   undo();
-  assert.equal(root(await phone.keys.open()), key);
+  assert.equal(root(await phone.open()), key);
+  // Nobody can put another key under the id of one: the server takes the id from the proof, whatever it is told.
+  const { key: k } = await w.server.status(ANA);
+  const other = newKey();
+  const stolen = { proof: b64url(await rootProof(other, ANA)), keyId: k!.keyId, replaces: k!.keyId };
+  assert.equal((await w.send(phone.session, "POST", "/key", stolen)).status, 200);
+  assert.notEqual((await w.server.status(ANA)).key!.keyId, k!.keyId);
+  const back = await phone.open();
+  assert.equal(root(await phone.keys.takeBack(back.older[0]!.key!)), key);
+});
+
+test("who has a half and the server too can make a seal that opens, with a key of theirs in it: it isn't taken for the person's", async () => {
+  const { w, cloud, code } = await start();
+  const half = (await readHalf([...cloud.entries.values()][0]!))!;
+  const [theirs, server] = [newKey(), newKey()];
+  const at = { userId: ANA, keyId: half.keyId, id: half.id, version: half.version };
+  const sealed = await sealWithHalves(theirs, half.personal, server, at);
+  assert.deepEqual(await openWithHalves(sealed, half.personal, server, at), theirs, "with both halves it opens");
+  const paper = (await w.server.status(ANA)).key!.code!;
+  const byCode = await sealWithCode(theirs, code.replaceAll("-", "").slice(0, 26), { ...at, id: paper.id, version: paper.version });
+  lying(w, "/release", (b) => ({ copies: b.copies.map((c: Json) => ({ ...c, half: b64url(server), sealed })), codes: b.codes.map((c: Json) => ({ ...c, sealed: byCode })) }));
+  const next = w.device({ personal: cloud });
+  assert.equal(await locked(next), "mismatch");
+  await assert.rejects(next.keys.restore(code), /code/);
+  assert.equal((next.local as ReturnType<typeof memoryDevice>).text, null, "nothing of it stays");
 });
 
 test("a database that dies right after a write, or before: the answer is lost, and nothing else", async () => {
@@ -258,18 +294,20 @@ test("a database that dies right after a write, or before: the answer is lost, a
       };
       const w = world({ store: dying });
       const phone = w.device();
-      let r = await phone.keys.open();
-      if (r.state !== "open") r = await phone.keys.open();
+      let r = await phone.open();
+      if (r.state !== "open") r = await phone.open();
       const key = root(r);
       const draft = await phone.keys.newCode();
       await draft.save().catch(() => draft.save());
       await phone.keys.rotate().catch(() => phone.keys.rotate());
-      assert.equal(root(await phone.keys.open()), key);
-      let next = await w.device({ personal: phone.personal }).keys.open();
-      if (next.state !== "open") next = await w.device({ personal: phone.personal }).keys.open();
+      assert.equal(root(await phone.open()), key);
+      let next = await w.device({ personal: phone.personal }).open();
+      if (next.state !== "open") next = await w.device({ personal: phone.personal }).open();
       assert.equal(root(next), key);
       assert.equal(root(await w.device({ personal: null }).keys.restore(draft.code)), key);
       assert.ok((phone.personal as Cloud).entries.size <= 3);
+      const told = w.events.map((e) => e.type);
+      assert.ok(told.includes("created") && told.includes("code_changed"), "what happened was told, though nobody heard the answer");
     }
   }
 });

@@ -12,10 +12,11 @@ import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { b64url, utf8, type Bytes } from "../src/bytes.ts";
 import { readCode, writeCode } from "../src/code.ts";
+import { sha256 } from "../src/crypto.ts";
 import {
-  accountTag, appKey, checkOf, codeKey, codeProof, context, halfProof, rootProof, sealWithCode, sealWithHalves, wrappingKey, writeHalf, type Place,
+  accountTag, appKey, checkOf, codeKey, codeProof, context, halfProof, keyId, rootProof, sealWithCode, sealWithHalves, wrappingKey, writeHalf, type Place,
 } from "../src/format.ts";
-import { copyStep, RENEW_MS, step, STRAY_MS, strays, type HalvesSeen, type Seen } from "../src/rules.ts";
+import { copyStep, MAKING_MS, RENEW_MS, step, strays, underWay, type HalvesSeen, type Seen } from "../src/rules.ts";
 
 export const FILE = new URL("../vectors/v1.json", import.meta.url);
 
@@ -23,7 +24,8 @@ const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "
 /** `n` bytes counting up from `from`: easy to see, and nobody's key. */
 const run = (from: number, n: number): Bytes => Uint8Array.from({ length: n }, (_, i) => (from + i) & 255);
 
-const ID = { key: b64url(run(0x10, 16)), copy: b64url(run(0x20, 16)), code: b64url(run(0x30, 16)), other: b64url(run(0x40, 16)) };
+const ID = { copy: b64url(run(0x20, 16)), code: b64url(run(0x30, 16)), other: b64url(run(0x40, 16)) };
+const ANA = "7d1f3c2e-0b7e-4e2b-9a49-3c1b8e7e2f10";
 const ROOT = run(0x01, 32);
 const PERSONAL = run(0x61, 32);
 const SERVER = run(0xa1, 32);
@@ -31,7 +33,7 @@ const NONCE = run(0xf0, 12);
 const SYMBOLS = "0123456789ABCDEFGHJKMNPQRS";
 
 async function copyVector(userId: string, version: number) {
-  const p: Place = { userId, keyId: ID.key, id: ID.copy, version };
+  const p: Place = { userId, keyId: await keyId(ROOT, userId), id: ID.copy, version };
   const proof = await halfProof(PERSONAL, p);
   return {
     userId, keyId: p.keyId, id: p.id, version,
@@ -46,7 +48,7 @@ async function copyVector(userId: string, version: number) {
 }
 
 async function codeVector(userId: string, version: number) {
-  const p: Place = { userId, keyId: ID.key, id: ID.code, version };
+  const p: Place = { userId, keyId: await keyId(ROOT, userId), id: ID.code, version };
   const proof = await codeProof(SYMBOLS, p);
   return {
     userId, keyId: p.keyId, id: p.id, version, symbols: SYMBOLS, code: await writeCode(SYMBOLS),
@@ -88,7 +90,7 @@ async function typedCodes() {
 
 /** A copy that opens, with one thing changed at a time: none of these may open, in any language. */
 async function refusedCopies() {
-  const good = await copyVector("7d1f3c2e-0b7e-4e2b-9a49-3c1b8e7e2f10", 1);
+  const good = await copyVector(ANA, 1);
   const base = { userId: good.userId, keyId: good.keyId, id: good.id, version: 1, personalHalf: good.personalHalf, serverHalf: good.serverHalf, sealed: good.sealed };
   const flip = (at: number) => {
     const body = Uint8Array.from(atob(good.sealed.slice(4).replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
@@ -116,34 +118,50 @@ async function refusedCopies() {
 }
 
 async function entries() {
-  const good = (await copyVector("7d1f3c2e-0b7e-4e2b-9a49-3c1b8e7e2f10", 3)).entry;
+  const good = (await copyVector(ANA, 3)).entry;
+  /** Changed, and with the checksum of what it says now: whole, and still not the one way of writing a half. */
+  const whole = async (from: string, to: string) => {
+    const body = good.replace(from, to).split(".").slice(0, 6).join(".");
+    return `${body}.${b64url((await sha256(utf8(body))).slice(0, 6))}`;
+  };
   return {
     good,
     damaged: [
       "", "dk1a", good.slice(0, -1), good.slice(0, 60), `${good}.x`, good.replace("dk1a", "dk2a"), good.replace(".3.", ".4."),
       `${good.slice(0, -9)}A${good.slice(-8)}`, ` ${good}`,
+      await whole(".3.", ".03."), await whole(".3.", ".0."), await whole(".1764700000000.", ".001764700000000."), await whole(".1764700000000.", ".-1."),
+      await whole(".1764700000000.", ".1764700000000000."),
     ],
   };
 }
 
-const none: HalvesSeen = { state: "read", matching: [], others: 0, damaged: 0 };
-const some: HalvesSeen = { state: "read", matching: ["c1"], others: 1, damaged: 0 };
+const read = (matching: string[], earlier = 0, others = 0, damaged = 0, recent = 0): HalvesSeen => ({ state: "read", matching, earlier, others, recent, damaged });
+const none = read([]);
+const some = read(["c1"], 1, 1);
 const seen: (Seen & { name: string })[] = [
   { name: "a key here, the server can't be read", here: "other", account: "unknown", halves: { state: "unreadable" }, create: true },
   { name: "nothing here, the server can't be read: nothing is made", here: "none", account: "unknown", halves: some, create: true },
   { name: "a key here, the account has none: it is put there", here: "other", account: "none", halves: none, create: true },
   { name: "the same when it may not make one: it doesn't have to", here: "other", account: "none", halves: none, create: false },
   { name: "nothing anywhere: the first key", here: "none", account: "none", halves: none, create: true },
-  { name: "nothing anywhere, whatever is in the cloud", here: "none", account: "none", halves: { state: "read", matching: [], others: 1, damaged: 1 }, create: true },
   { name: "nothing anywhere, and told not to", here: "none", account: "none", halves: none, create: false },
+  { name: "the server has no key and the cloud has a half: a key was lost, and none is made", here: "none", account: "none", halves: read([], 0, 1), create: true },
+  { name: "the same with a half cut short", here: "none", account: "none", halves: read([], 0, 0, 1), create: true },
+  { name: "a half made minutes ago: another device is making the first key", here: "none", account: "none", halves: read([], 0, 1, 0, 1), create: true },
+  { name: "the same beside one that is older", here: "none", account: "none", halves: read([], 0, 2, 1, 1), create: false },
+  { name: "a half made minutes ago of a key the server doesn't know, and the account has another", here: "none", account: "key", halves: read([], 0, 1, 0, 1), create: true },
+  { name: "the same when it may not make one: that it was lost is what there is to say", here: "none", account: "none", halves: read([], 0, 1), create: false },
+  { name: "a key here, the account has none, and the cloud has a half: it is put there", here: "other", account: "none", halves: read([], 0, 1), create: true },
+  { name: "nothing here nor on the server, and a cloud that can't be read", here: "none", account: "none", halves: { state: "unreadable" }, create: true },
   { name: "the account's key here", here: "same", account: "key", halves: none, create: true },
   { name: "the account's key here, whatever the cloud says", here: "same", account: "key", halves: { state: "unreadable" }, create: true },
   { name: "a new device with the right half", here: "none", account: "key", halves: some, create: true },
   { name: "an earlier key here, and the right half", here: "other", account: "key", halves: some, create: true },
   { name: "a new device, the cloud empty", here: "none", account: "key", halves: none, create: true },
-  { name: "a new device, another account's cloud", here: "none", account: "key", halves: { state: "read", matching: [], others: 1, damaged: 0 }, create: true },
-  { name: "a new device, a half cut short", here: "none", account: "key", halves: { state: "read", matching: [], others: 0, damaged: 1 }, create: true },
-  { name: "a new device, one of each", here: "none", account: "key", halves: { state: "read", matching: [], others: 1, damaged: 1 }, create: true },
+  { name: "a new device, the half of a key that was given up", here: "none", account: "key", halves: read([], 1, 1, 1), create: true },
+  { name: "a new device, another account's cloud", here: "none", account: "key", halves: read([], 0, 1), create: true },
+  { name: "a new device, a half cut short", here: "none", account: "key", halves: read([], 0, 0, 1), create: true },
+  { name: "a new device, one of each", here: "none", account: "key", halves: read([], 0, 1, 1), create: true },
   { name: "a new device, no cloud", here: "none", account: "key", halves: { state: "no-store" }, create: true },
   { name: "a new device, a cloud that can't be read", here: "none", account: "key", halves: { state: "unreadable" }, create: true },
   { name: "an earlier key here, nothing else", here: "other", account: "key", halves: none, create: true },
@@ -155,21 +173,20 @@ const copySteps: { name: string; halves: HalvesSeen; copies: { id: string; endsA
   { name: "a half of a copy with time left", halves: some, copies: [{ id: "c1", endsAt: NOW + RENEW_MS + 1 }], now: NOW },
   { name: "a half of a copy about to go", halves: some, copies: [{ id: "c1", endsAt: NOW + RENEW_MS }], now: NOW },
   { name: "the cloud cleared", halves: none, copies: [{ id: "c1", endsAt: null }], now: NOW },
-  { name: "another account's cloud", halves: { state: "read", matching: [], others: 2, damaged: 0 }, copies: [{ id: "c1", endsAt: null }], now: NOW },
-  { name: "a half cut short", halves: { state: "read", matching: [], others: 0, damaged: 1 }, copies: [{ id: "c1", endsAt: null }], now: NOW },
+  { name: "another account's cloud", halves: read([], 0, 2), copies: [{ id: "c1", endsAt: null }], now: NOW },
+  { name: "only the half of a key that was given up", halves: read([], 1), copies: [{ id: "c1", endsAt: null }], now: NOW },
+  { name: "a half cut short", halves: read([], 0, 0, 1), copies: [{ id: "c1", endsAt: null }], now: NOW },
   { name: "no copy yet", halves: none, copies: [], now: NOW },
   { name: "no cloud", halves: { state: "no-store" }, copies: [], now: NOW },
   { name: "a cloud that can't be read", halves: { state: "unreadable" }, copies: [{ id: "c1", endsAt: null }], now: NOW },
 ];
 const straysCases = [
-  { name: "one the server has, one it doesn't, one just made, one from tomorrow", known: ["c1"], now: NOW, halves: [
-    { id: "c1", madeAt: 0 }, { id: "c2", madeAt: NOW - STRAY_MS - 1 }, { id: "c3", madeAt: NOW - STRAY_MS }, { id: "c4", madeAt: NOW + 86_400_000 },
-  ] },
+  { name: "one the server has, one it destroyed, and one it says nothing of", halves: ["c1", "c2", "c3"], copies: ["c1"], ended: ["c2", "c9"] },
+  { name: "one it has and says it destroyed: it stays", halves: ["c1"], copies: ["c1"], ended: ["c1"] },
+  { name: "a server that knows none of them", halves: ["c1", "c2"], copies: [], ended: [] },
 ];
 
 export async function vectors() {
-  const root = { userId: "7d1f3c2e-0b7e-4e2b-9a49-3c1b8e7e2f10", keyId: ID.key };
-  const proof = await rootProof(ROOT, root);
   const texts = [["halves", "a", "bc"], ["halves", "ab", "c"], ["app", ""], ["app", String.fromCharCode(0xf1, 0x65e5)]] as [string, ...string[]][];
   return {
     about: "direct-keys format 1 (docs/FORMAT.md). Byte strings in hex, except where the format itself writes base64url. Made by scripts/vectors.ts.",
@@ -190,22 +207,25 @@ export async function vectors() {
     ],
     contexts: texts.map(([label, ...fields]) => ({ label, fields, bytes: hex(context(label, ...fields)) })),
     copies: [
-      await copyVector("7d1f3c2e-0b7e-4e2b-9a49-3c1b8e7e2f10", 1),
-      await copyVector("7d1f3c2e-0b7e-4e2b-9a49-3c1b8e7e2f10", 1234567890),
-      await copyVector(`ana+${String.fromCharCode(0xf1, 0x65e5)}@example.com`, 7),
+      await copyVector(ANA, 1),
+      await copyVector(ANA, 1234567890),
+      await copyVector(`user ${String.fromCharCode(0xf1, 0x65e5)}/7`, 7),
     ],
     refusedCopies: await refusedCopies(),
-    codes: [await codeVector("7d1f3c2e-0b7e-4e2b-9a49-3c1b8e7e2f10", 2)],
+    codes: [await codeVector(ANA, 2)],
     typedCodes: await typedCodes(),
     root: {
-      ...root, root: hex(ROOT), rootProof: b64url(proof), rootCheck: await checkOf(proof),
+      userId: ANA, root: hex(ROOT), rootProof: b64url(await rootProof(ROOT, ANA)), keyId: await keyId(ROOT, ANA),
+      // The same key is another one for another person.
+      others: [{ userId: "2", keyId: await keyId(ROOT, "2") }],
       appKeys: await Promise.all(["documents", "notes", ""].map(async (name) => ({ name, key: hex(await appKey(ROOT, name)) }))),
     },
-    accounts: await Promise.all([["default", root.userId], ["staging", root.userId], ["default", "2"]].map(async ([namespace, userId]) => ({ namespace, userId, tag: await accountTag(namespace!, userId!) }))),
+    accounts: await Promise.all([["default", ANA], ["staging", ANA], ["default", "2"]].map(async ([namespace, userId]) => ({ namespace, userId, tag: await accountTag(namespace!, userId!) }))),
     entries: await entries(),
     steps: seen.map((s) => ({ ...s, then: step(s) })),
     copySteps: copySteps.map((s) => ({ ...s, then: copyStep(s) })),
-    strays: straysCases.map((s) => ({ ...s, then: strays(s.halves, s.known, s.now) })),
+    strays: straysCases.map((s) => ({ ...s, then: strays(s.halves, s.copies, s.ended) })),
+    underWay: [0, MAKING_MS - 1, MAKING_MS, 1 - MAKING_MS, -MAKING_MS, NOW].map((ago) => ({ madeAt: NOW - ago, now: NOW, then: underWay(NOW - ago, NOW) })),
   };
 }
 

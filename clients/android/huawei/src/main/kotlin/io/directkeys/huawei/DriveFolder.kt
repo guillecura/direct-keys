@@ -10,6 +10,7 @@ import com.huawei.cloud.services.drive.DriveScopes
 import com.huawei.cloud.services.drive.model.File
 import com.huawei.hmf.tasks.Task
 import com.huawei.hmf.tasks.Tasks
+import com.huawei.hms.common.ApiException
 import com.huawei.hms.support.account.AccountAuthManager
 import com.huawei.hms.support.account.request.AccountAuthParams
 import com.huawei.hms.support.account.request.AccountAuthParamsHelper
@@ -63,9 +64,51 @@ internal object HuaweiId {
             if (finished.isSuccessful) {
                 waiting.resume(finished.result)
             } else {
-                waiting.resumeWithException(PersonalStoreException(Reason.REFUSED, "nobody is signed in with HUAWEI ID: ${finished.exception?.message ?: "cancelled"}", finished.exception))
+                waiting.resumeWithException(failure(finished.exception))
             }
         }
+    }
+
+    /**
+     * Account Kit's 2002, "the app has not been authorized", is what a silent sign-in answers when the person has to be shown
+     * the sheet. Any other (2005 is the network's) is not having been able to ask: no button of the app's would mend it.
+     */
+    internal fun failure(e: Exception?): PersonalStoreException {
+        val code = (e as? ApiException)?.statusCode
+        val said = "${code ?: ""} ${e?.message ?: "cancelled"}".trim()
+        return if (code == 2002) PersonalStoreException(Reason.REFUSED, "nobody has allowed the app with a HUAWEI ID: $said", e)
+        else PersonalStoreException(Reason.UNAVAILABLE, "HUAWEI ID couldn't be asked: $said", e)
+    }
+}
+
+/**
+ * What Drive said no to, in the words of a [PersonalStoreException]. It answers with an HTTP status and, in the body, a code
+ * whose last four digits say which case it is: a 403 is anything from terms nobody accepted to a full Drive.
+ *
+ * https://developer.huawei.com/consumer/en/doc/HMSCore-Guides/status-code-0000001050992633
+ */
+internal object DriveAnswer {
+    /** The four digits, or null when the body has none. */
+    fun code(body: String?): Int? = body?.let { Regex("\"errorCode\"\\s*:\\s*\"?\\d*?(\\d{4})\"?\\s*[,}]").find(it) }?.groupValues?.get(1)?.toIntOrNull()
+
+    fun reason(status: Int, code: Int?): Reason = when {
+        // Not authorized, or not any more: they said no, or haven't been asked, or took it back.
+        status == 401 -> Reason.REFUSED
+        code == 4033 -> Reason.TERMS
+        code == 4032 -> Reason.UNSUPPORTED
+        code == 4039 -> Reason.FULL
+        // The policy being updated, a cursor or a lock that ended, too many requests, its own servers: it passes.
+        code == 4031 || status in setOf(409, 410, 412, 429) || status >= 500 -> Reason.UNAVAILABLE
+        else -> Reason.FAILED
+    }
+
+    /** The folder isn't there: Drive makes it with the first file. */
+    fun isNoFolder(status: Int, code: Int?): Boolean = status == 404 || (status == 400 && code == 4009)
+
+    /** With the status and the code, for whoever reads the app's log, and nothing else of the answer. */
+    fun exception(status: Int, body: String?, cause: Throwable? = null): PersonalStoreException {
+        val code = code(body)
+        return PersonalStoreException(reason(status, code), "HUAWEI Drive answered $status${code?.let { " ($it)" }.orEmpty()}", cause)
     }
 }
 
@@ -78,7 +121,13 @@ internal class DriveFolder(private val context: Context) : Folder {
         for (page in 1..20) {
             val request = drive.files().list().setContainers(CONTAINER).setPageSize(100).setFields("category,nextCursor,files/id,files/fileName,files/size")
             if (cursor != null) request.setCursor(cursor)
-            val answer = request.execute()
+            val answer = try {
+                request.execute()
+            } catch (e: HttpResponseException) {
+                // Nobody has seen what it says of a folder with nothing in it yet: if it is that there is none, there are none.
+                if (page == 1 && DriveAnswer.isNoFolder(e.statusCode, DriveAnswer.code(e.content))) return@drive emptyList<Folder.Kept>()
+                throw e
+            }
             // getSize(), not `size`: Drive's models are maps, and a map's size is how many fields it has.
             for (file in answer.getFiles().orEmpty()) found += Folder.Kept(file.getId(), file.getFileName().orEmpty(), file.getSize() ?: 0L)
             cursor = answer.getNextCursor()
@@ -111,9 +160,14 @@ internal class DriveFolder(private val context: Context) : Folder {
         drive { drive -> drive.files().delete(file.id).execute() }
     }
 
-    override suspend fun agreement(): String? = drive { drive ->
-        val about: Map<*, *> = drive.about().get().setFields("*").execute()
-        if (about["needUpdate"] == true) about["updateUrl"] as? String else null
+    override suspend fun agreement(): String? = try {
+        drive { drive ->
+            val about: Map<*, *> = drive.about().get().setFields("*").execute()
+            if (about["needUpdate"] == true) about["updateUrl"] as? String ?: DRIVE else null
+        }
+    } catch (e: PersonalStoreException) {
+        // Terms never accepted at all: Huawei says to send the person there.
+        if (e.reason == Reason.TERMS) DRIVE else throw e
     }
 
     /** Runs [work] off the main thread with a Drive signed in as the person, and says why when it can't. */
@@ -124,7 +178,7 @@ internal class DriveFolder(private val context: Context) : Folder {
                 val credential = DriveCredential.Builder(account.unionId, DriveCredential.AccessMethod { HuaweiId.freshToken(context) }).build()
                 work(Drive.Builder(credential.setAccessToken(account.accessToken), context).build())
             } catch (e: HttpResponseException) {
-                throw PersonalStoreException(if (e.statusCode == 403) Reason.REFUSED else Reason.UNAVAILABLE, "HUAWEI Drive answered ${e.statusCode}", e)
+                throw DriveAnswer.exception(e.statusCode, e.content, e)
             } catch (e: IOException) {
                 throw PersonalStoreException(Reason.UNAVAILABLE, "HUAWEI Drive couldn't be reached: ${e.message}", e)
             }
@@ -133,6 +187,7 @@ internal class DriveFolder(private val context: Context) : Folder {
 
     private companion object {
         const val CONTAINER = "applicationData"
+        const val DRIVE = "https://cloud.huawei.com/"
         const val TEXT = "text/plain"
         const val MAX_BYTES = 4096L
     }

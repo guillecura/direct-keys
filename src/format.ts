@@ -9,7 +9,7 @@ import { hkdf, openBox, random, sealBox, sha256, NONCE_BYTES, TAG_BYTES } from "
 
 /** The root key, and each half: 32 bytes. */
 export const KEY_BYTES = 32;
-/** A key's id, and a copy's: 16 random bytes, 22 characters of base64url. */
+/** An id: 16 bytes, 22 characters of base64url. A copy's and a code's are random; a key's comes from the key (`keyIdOf`). */
 export const ID_BYTES = 16;
 /** A proof and a check: 32 bytes. */
 export const PROOF_BYTES = 32;
@@ -102,14 +102,22 @@ export const isSealed = (v: unknown): v is string => typeof v === "string" && se
 /**
  * A proof of holding a secret without giving it: a value derived from it one way, for one place. The server keeps its
  * SHA-256 (the check) and hands half B over only to who shows the proof of half A, a code's copy only to who shows the
- * code's, and changes a record only for who shows the root key's.
+ * code's, and changes a key only for who shows the root key's.
  */
 export const halfProof = (personal: Bytes, p: Omit<Place, "version">) => hkdf(personal, context("proof/half", p.userId, p.keyId, p.id));
 export const codeProof = (symbols: string, p: Omit<Place, "version">) => hkdf(utf8(symbols), context("proof/code", p.userId, p.keyId, p.id));
-export const rootProof = (root: Bytes, p: Pick<Place, "userId" | "keyId">) => hkdf(root, context("proof/root", p.userId, p.keyId));
+export const rootProof = (root: Bytes, userId: string) => hkdf(root, context("proof/root", userId));
 
-/** What the server keeps of a proof. */
+/** What the server keeps of a half's proof, and of a code's. */
 export const checkOf = async (proof: Bytes): Promise<string> => b64url(await sha256(proof));
+
+/**
+ * A key's id: the first 16 bytes of its proof's SHA-256. It comes from the key and nobody chooses it, so the same key is
+ * never there under two ids, nor two keys under one, and the server, which is only shown proofs, can't be told another's.
+ */
+export const keyIdOf = async (proof: Bytes): Promise<string> => b64url((await sha256(proof)).slice(0, ID_BYTES));
+/** The id of that root key, for that person. */
+export const keyId = async (root: Bytes, userId: string): Promise<string> => keyIdOf(await rootProof(root, userId));
 
 // MARK: The app's own keys
 
@@ -146,6 +154,6 @@ export async function readHalf(entry: string): Promise<Half | null> {
   const [, keyId, id, version, madeAt, half, check] = parts as [string, string, string, string, string, string, string];
   if ((await entryCheck(parts.slice(0, 6).join("."))) !== check) return null;
   const personal = fromB64url(half, KEY_BYTES);
-  if (!isId(keyId) || !isId(id) || !personal || !/^[1-9]\d{0,14}$/.test(version) || !/^\d{1,15}$/.test(madeAt)) return null;
+  if (!isId(keyId) || !isId(id) || !personal || !/^[1-9]\d{0,14}$/.test(version) || !/^(?:0|[1-9]\d{0,14})$/.test(madeAt)) return null;
   return { keyId, id, version: Number(version), madeAt: Number(madeAt), personal };
 }

@@ -5,24 +5,25 @@
  * key with, from its recovery code.
  *
  *   const keys = createKeys({ userId, server: httpKeys({ url, headers }), device, personal });
- *   const r = await keys.open();
+ *   const r = await keys.open({ create: true });
  *   if (r.state === "open") seal(await r.key.derive("documents"));
  *
- * One instance per account in the app: its calls wait for each other.
+ * The calls of every client made with the same `device` wait for each other. Only a key that is on the device already
+ * doesn't wait for anything: `open()` hands it over at once, and asks the server and the cloud meanwhile (`check`).
  */
 
 import { b64url, fromB64url, same, type Bytes } from "./bytes.ts";
 import { newSymbols, readCode, writeCode } from "./code.ts";
 import {
-  accountTag, appKey, checkOf, codeProof, halfProof, isId, isUserId, isVersion, KEY_BYTES, newId, newKey, openWithCode, openWithHalves,
+  accountTag, appKey, checkOf, codeProof, halfProof, isId, isUserId, isVersion, KEY_BYTES, keyId, newId, newKey, openWithCode, openWithHalves,
   readHalf, rootProof, sealWithCode, sealWithHalves, writeHalf, type Half,
 } from "./format.ts";
 import type { PersonalStore } from "./personal.ts";
-import { copyStep, step, strays, type HalvesSeen, type LockedReason } from "./rules.ts";
+import { copyStep, step, strays, underWay, type HalvesSeen, type LockedReason } from "./rules.ts";
 import type { KeyStatus, Status } from "./server.ts";
 
 export { readCode, type CodeProblem } from "./code.ts";
-export { memoryPersonal, PersonalStoreError, type PersonalEntry, type PersonalStore } from "./personal.ts";
+export { memoryPersonal, PersonalStoreError, type PersonalEntry, type PersonalProblem, type PersonalStore } from "./personal.ts";
 export type { LockedReason } from "./rules.ts";
 export type { KeyStatus, Status } from "./server.ts";
 
@@ -31,7 +32,16 @@ export interface DeviceStore {
   /** What `write` kept, or null. Throws when it can't be read now: that is never "no key". */
   read(): Promise<string | null>;
   write(text: string | null): Promise<void>;
+  /**
+   * Runs `work` while nobody else with this store runs theirs. **A page needs it**, since two tabs would write over each
+   * other's key: `(work) => navigator.locks.request("keys", work)`. Without it, only the clients given this same object
+   * wait for each other.
+   */
+  alone?(work: () => Promise<void>): Promise<unknown>;
 }
+
+/** Whose turn it is with each store. */
+const turns = new WeakMap<DeviceStore, Promise<unknown>>();
 
 /** A device store in memory, for tests. */
 export function memoryDevice(text: string | null = null): DeviceStore & { text: string | null } {
@@ -53,14 +63,20 @@ export type KeyCall = (method: "GET" | "POST", path: string, body?: unknown) => 
 export function httpKeys(o: { url: string; headers?: () => HeadersInit | Promise<HeadersInit>; fetch?: typeof fetch; timeoutMs?: number }): KeyCall {
   const base = o.url.replace(/\/+$/, "");
   return async (method, path, body) => {
-    const headers = new Headers(await o.headers?.());
+    const signal = AbortSignal.timeout(o.timeoutMs ?? 15_000);
+    // The app's own session may need the network to renew itself, and hang there: it is waited for no longer than the rest.
+    const late = new Promise<never>((_, no) => signal.addEventListener("abort", () => no(signal.reason), { once: true }));
+    late.catch(() => undefined);
+    const headers = new Headers(await Promise.race([o.headers?.(), late]));
     headers.set("accept", "application/json");
     if (body !== undefined) headers.set("content-type", "application/json");
     const res = await (o.fetch ?? fetch)(base + path, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(o.timeoutMs ?? 15_000),
+      // An address that moved is a setting to fix, not one to follow with a half in hand.
+      redirect: "manual",
+      signal,
     });
     const text = await res.text();
     let json: unknown = null;
@@ -76,7 +92,7 @@ export function httpKeys(o: { url: string; headers?: () => HeadersInit | Promise
 
 /** The root key on this device. */
 export interface RootKey {
-  /** Keep it beside what the key seals: after a start over, it says which key opens what. */
+  /** Keep it beside what the key seals: after a start over, it says which key opens what. It comes from the key, so it is the same everywhere. */
   id: string;
   /** The 32 bytes. An app that brought its own key (`adopt`) uses them as they are; a new one takes `derive`. */
   bytes: Uint8Array;
@@ -84,34 +100,80 @@ export interface RootKey {
   derive(name: string): Promise<Uint8Array>;
 }
 
+/** A key that isn't the account's, or isn't any more: one it had before somebody started over, or the app's own, when the account has another. */
+export interface OlderKey {
+  id: string;
+  /** The key itself, when this device has it: to open what it sealed, or to make it the account's again (`takeBack`). */
+  key: RootKey | null;
+  /**
+   * Until when the server can still bring it back (milliseconds, its clock): after that it is gone for good. Null when
+   * it can't, or wasn't asked. With `key` here and no `until`, this device may be the only place that has it.
+   */
+  until: number | null;
+  /** Its half is in this cloud: `openOlder()` opens it. */
+  half: boolean;
+  /** It has a recovery code: `restore(code)` opens it. */
+  code: boolean;
+}
+
+/** The half in the person's cloud: it opens a copy (`kept`), one was put there now (`added`), it couldn't be read or written now (`failed`), it wasn't looked at (`unknown`), or there is no such cloud (`none`). */
+export type Personal = "kept" | "added" | "failed" | "none" | "unknown";
+
 export type Opened =
   | {
       state: "open";
       key: RootKey;
       /** `here`: it was on this device. `restored`: both halves were there. `code`: the recovery code. `adopted`: the app's own key, now the account's. */
       how: "here" | "created" | "adopted" | "restored" | "code";
-      /** False when the server couldn't be read: the key this device has, as it is. */
+      /** The server says that this is the account's key. False when it wasn't asked yet (`check`) or couldn't be (`problem`). */
       checked: boolean;
-      /** The half in the person's cloud: it opens a copy (`kept`), one was put there now (`added`), it couldn't be read or written, or wasn't looked at, now (`failed`), or there is no such cloud (`none`). */
-      personal: "kept" | "added" | "failed" | "none";
-      /** Whether the account has a recovery code. Null when the server couldn't be read. */
+      /**
+       * What is wrong on the server's side, when something is: `offline`, `unauthorized` (sign in again; the key works
+       * meanwhile), any other reason why it couldn't be asked, or `behind`: it says less than this device has seen it
+       * say, so a backup was put in its place. With `checked` false, that backup doesn't know this key: `takeBack(key)`
+       * makes it the account's again.
+       */
+      problem: string | null;
+      personal: Personal;
+      /** Why `personal` is `failed`: the cloud's own reason (`refused`, `unavailable`, `terms`, `full`…), `timeout` when it didn't answer, `pending` when it took the half and doesn't show it yet, or the server's. */
+      personalProblem: string | null;
+      /** Whether the account's key has a recovery code: offer one when false. Null when nobody knows. */
       code: boolean | null;
-      /** Keys given up that this device still has, to open what they sealed. */
-      older: RootKey[];
+      /** The account's other keys: those here, and those that can still be brought back. The last one given up comes first. */
+      older: OlderKey[];
+      /**
+       * When the key was on this device, it is handed over at once and the server and the cloud are asked meanwhile: this
+       * is what they say, as another `Opened`. It goes on whether or not it is waited for, and rejects as `open()` does.
+       */
+      check: Promise<Opened> | null;
     }
   | {
-      /** The account has a key this device can't open by itself: the recovery code opens it, if `code`. */
+      /** The account has a key this device can't open by itself. */
       state: "locked";
       why: LockedReason;
+      /** `behind`, as above. */
+      problem: string | null;
+      /** With `no-store`: why the cloud can't be used, as above. */
+      personalProblem: string | null;
+      /** A recovery code opens one of the account's keys: its own, or one in `older`. Ask for it. */
       code: boolean;
-      older: RootKey[];
+      older: OlderKey[];
     }
-  /** Half B is handed only to who signed in minutes ago: sign in again, then the same call. */
-  | { state: "sign-in"; older: RootKey[] }
-  /** Not now, and nothing was changed: no network, a server that failed, too many tries (`retryAfter`, seconds). */
-  | { state: "later"; reason: string; retryAfter: number | null; older: RootKey[] }
+  /** The server wants somebody who has just signed in, or any session at all: sign in again, then the same call. */
+  | { state: "sign-in"; older: OlderKey[] }
+  /**
+   * Not now: no network, a server that failed, too many tries (`retryAfter`, seconds), or another device that is making the
+   * account's first key right now (`under_way`). A start over may still have got there; this device has its key if so.
+   */
+  | { state: "later"; reason: string; retryAfter: number | null; older: OlderKey[] }
   /** The account has no key, and it was told not to make one. */
-  | { state: "empty" };
+  | { state: "empty"; older: OlderKey[] };
+
+/** What `forget()` did. */
+export type Forgotten =
+  | { done: true }
+  /** Nothing: this device would have been the last to have these keys, by their ids. None in the list when the server or the cloud couldn't be asked. */
+  | { done: false; last: string[] };
 
 /** Why a call didn't go through: the server's reason with its status, or one of the client's own (status 0). */
 export class KeysError extends Error {
@@ -133,32 +195,38 @@ export class KeysError extends Error {
 /** Answers after which what was sent is not there, and won't be: the server looked, and said no. */
 const REFUSED = ["conflict", "wrong_proof", "too_many_copies", "too_many_keys", "last_way", "gone", "bad_request", "reauth_needed"];
 
-/** What the server says that a device with the key must hear too. Any other failure to read it leaves the key it has. */
+/** What the server says of the account or of the session, rather than of itself: never taken for a failure to read it. */
 const STOPS = ["unauthorized", "gone", "other_user"];
 
 export interface KeysOptions {
-  /** The person's id: the same text the server's `authorize` gives, letter for letter (a UUID in lower case, on every platform). */
+  /**
+   * The person's id: the same text the server's `authorize` gives, letter for letter (a UUID in lower case, on every
+   * platform), and for ever: with another one, neither the cloud nor the recovery code opens anything.
+   */
   userId: string;
   server: KeyCall;
   /** Where this device keeps the key: one store for this account. */
   device: DeviceStore;
-  /** The person's own cloud; null where there is none (a browser). */
-  personal?: PersonalStore | null;
+  /** The person's own cloud; null, said on purpose, where there is none (a browser). */
+  personal: PersonalStore | null;
   /** Tells apart two servers with the same people and the same cloud: give a test build that talks to another one its own (`staging`). */
   namespace?: string;
+  /** How long a cloud that doesn't answer is waited for (20 seconds). */
+  patienceMs?: number;
 }
 
 export interface Keys {
   /**
-   * The account's key on this device: the one it holds, or brought back with both halves, or the account's first.
-   * Call it at each start and after each sign-in. It never makes a key for an account that has one, and never ends a
-   * way back.
+   * The account's key on this device: the one it holds, at once; or brought back with both halves; or the account's
+   * first. Call it at each start and after each sign-in. It never makes a key for an account that has one, nor for one
+   * whose cloud has a half of one.
    *
-   * `create: false` when the app knows the account has sealed data already: a server that lost its table looks like a
-   * person's first day. `adopt`: a 32-byte key the app already has on this device, to be the account's root key. Only a
-   * random one: what the server keeps to recognize it would let it guess a key that came from a password.
+   * `create`: whether a first key may be made. False when the app knows that the account has sealed data already: a
+   * server that lost its table looks like a person's first day. `adopt`: a 32-byte key the app already has on this
+   * device, to be the account's root key; when the account has another, it comes back in `older`. Only a random one:
+   * what the server and the cloud keep to recognize it would let them guess a key that came from a password.
    */
-  open(o?: { create?: boolean; adopt?: Uint8Array }): Promise<Opened>;
+  open(o: { create: boolean; adopt?: Uint8Array }): Promise<Opened>;
   /** The key from the recovery code, as typed. Throws `code_incomplete`, `code_symbol` or `code_typo` before asking anybody, and `code_wrong`. */
   restore(code: string): Promise<Opened>;
   /**
@@ -169,24 +237,36 @@ export interface Keys {
   /**
    * New halves for the same root key: nothing sealed with it changes. The copies this cloud opened wait 30 days and
    * go, since the new half may take a while to reach the cloud. `everywhere`: every other copy too, in any cloud.
-   * `now`: they go at once, for a half that is in somebody else's hands.
+   * `now`: they go at once, for a half that is in somebody else's hands; with both, so does what the server keeps of the
+   * older keys this device has. The new half may not have left this device yet, so without a recovery code `now` is
+   * refused (`no_code`), unless `withoutCode` says that it is known.
    */
-  rotate(o?: { everywhere?: boolean; now?: boolean }): Promise<void>;
+  rotate(o?: { everywhere?: boolean; now?: boolean; withoutCode?: boolean }): Promise<void>;
   /**
-   * Another key for the account, when this one can't be opened any more. What it sealed stays sealed: ask first. The
-   * server keeps the key given up for 30 days. With a key this device still has (`older`), that one is the account's
-   * again; with the app's own 32 random bytes, those are.
+   * A new key for the account, when its own can't be opened any more. What that one sealed stays sealed: ask first. The
+   * server keeps it for 30 days, and until then it can be brought back.
    */
-  startOver(key?: { id?: string; bytes: Uint8Array }): Promise<Opened>;
-  /** The keys given up whose half has turned up in this cloud, opened: they come in `older` from then on. */
-  openOlder(): Promise<RootKey[]>;
+  startOver(): Promise<Opened>;
+  /**
+   * Makes this key the account's again, in place of the one it has, which is given up in its turn: one of `older`, or the
+   * app's own 32 random bytes.
+   */
+  takeBack(key: Pick<RootKey, "bytes">): Promise<Opened>;
+  /** Opens the keys given up whose half is in this cloud, and answers as `open()` does, with them in `older`. */
+  openOlder(): Promise<Opened>;
   /** What the server has: the copies and where their halves are, the recovery code's date. */
   status(): Promise<Status>;
-  /** Takes the key off this device (a sign-out). False, and nothing done, unless there is another way back to it or `evenIfLast`. */
-  forget(o?: { evenIfLast?: boolean }): Promise<boolean>;
+  /**
+   * Takes the key off this device (a sign-out), unless it would be the last to have one: only the account's key, with a
+   * copy in use whose half is in this cloud or with its recovery code, can be had again. **Look at the answer**: it may
+   * have done nothing. `evenIfLast` does it all the same.
+   */
+  forget(o?: { evenIfLast?: boolean }): Promise<Forgotten>;
   /**
    * After the account was deleted on the server: takes the key off this device, and every half under this account's name
    * out of this cloud (another server's too, if it has the same people and wasn't given a `namespace` of its own).
+   * Throws `not_deleted`, with nothing done, while the server still has a key of the account's. A session that ended is
+   * what a deletion leaves, so with one it goes ahead without asking: at a sign-out it is `forget()`, never this.
    */
   erase(): Promise<void>;
 }
@@ -205,50 +285,80 @@ interface MadeCopy {
 /** Something under way, written down before it starts, so a device that stops halfway goes on with the same one. */
 type Making =
   | { what: "key"; keyId: string; root: string; brought: boolean; replaces: string | null; copy: MadeCopy | null }
-  | { what: "copy"; keyId: string; copy: MadeCopy; end: string[] | "all"; when: "later" | "now" };
+  | { what: "copy"; keyId: string; copy: MadeCopy };
 
 interface Local {
   v: 1;
   /** The account's key as this device last knew it; null when the account moved to one it can't open. */
   current: string | null;
-  keys: { id: string; root: string }[];
+  /** `unused`: made for a request the server never answered. It sealed nothing, and is kept in case that got there. */
+  keys: { id: string; root: string; unused?: true }[];
   making: Making | null;
+  /** What the server had said by `at`, its clock, the last time there was news: one that says less has gone back in time. */
+  seen: { change: number; at: number; code: string | null } | null;
 }
 
-const EMPTY: Local = { v: 1, current: null, keys: [], making: null };
+interface Known {
+  local: Local;
+  status: Status;
+}
+
+/** What a new copy takes the place of. Only the call that asked for it does: finishing one later ends nothing. */
+interface Ending {
+  end: string[] | "all";
+  when: "later" | "now";
+  /** The proofs of the keys given up that go with it. */
+  drop: string[];
+}
+
+const EMPTY: Local = { v: 1, current: null, keys: [], making: null, seen: null };
+const NOTHING: Ending = { end: [], when: "later", drop: [] };
 /** Tries at a change another device got ahead of. */
 const TRIES = 4;
 /** What one release may ask for. */
 const MAX_ASKED = 8;
+const DAY = 86_400_000;
 
 const isNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const list = (v: unknown): Record<string, unknown>[] | null => (Array.isArray(v) && v.every((x) => x && typeof x === "object") ? v : null);
+const keysOf = (s: Status): KeyStatus[] => (s.key ? [s.key, ...s.givenUp] : s.givenUp);
 
 /** The server's status, checked: anything else is an answer that says nothing, never "no key". */
 function readStatus(v: unknown): Status {
   const s = v as Status | null;
   const key = (k: unknown): boolean => {
     const x = k as KeyStatus | null;
-    return !!x && isId(x.keyId) && isVersion(x.version) && fromB64url(x.check, 32) !== null && !!list(x.copies)?.every((c) => isId(c.id) && isVersion(c.version) && fromB64url(c.check, 32) !== null && (c.endsAt === null || isNumber(c.endsAt)))
-      && (x.code === null || (isId(x.code?.id) && isVersion(x.code.version)));
+    return !!x && isId(x.keyId) && isVersion(x.version) && isNumber(x.since)
+      && !!list(x.copies)?.every((c) => isId(c.id) && isVersion(c.version) && isNumber(c.createdAt) && fromB64url(c.check, 32) !== null && (c.endsAt === null || isNumber(c.endsAt)))
+      && (x.code === null || (isId(x.code?.id) && isVersion(x.code.version) && isNumber(x.code.createdAt)));
   };
-  if (!s || typeof s !== "object" || typeof s.userId !== "string" || !isNumber(s.now) || !(s.key === null || key(s.key)) || !list(s.givenUp)?.every(key)) {
+  if (!s || typeof s !== "object" || typeof s.userId !== "string" || !isNumber(s.now) || !isNumber(s.change) || !(s.key === null || key(s.key)) || !list(s.givenUp)?.every(key) || !Array.isArray(s.ended)) {
     throw new KeysError("bad_response", { message: "the answer isn't a direct-keys server's" });
   }
   return s;
 }
 
+/** An error with the word that tells the app what it was. */
+const saying = (reason: string, message: string) => Object.assign(new Error(message), { reason });
+/** Why a cloud didn't do what it was asked, in its own word. */
+const wordOf = (e: unknown): string => {
+  const reason = (e as { reason?: unknown } | null)?.reason;
+  return typeof reason === "string" ? reason : "failed";
+};
+
 export function createKeys(o: KeysOptions): Keys {
   const { userId } = o;
   if (!isUserId(userId)) throw new TypeError("a user id is 1 to 256 bytes of text");
-  const cloud = o.personal ?? null;
+  if (o.personal === undefined) throw new TypeError("direct-keys: say where the person's half goes (personal), or null for nowhere");
+  const cloud = o.personal;
   const account = accountTag(o.namespace ?? "default", userId);
+  const patienceMs = o.patienceMs ?? 20_000;
 
-  // One thing at a time: two calls of the same app never race each other.
-  let last: Promise<unknown> = Promise.resolve();
+  // One thing at a time with a store, however many clients the app made for it: what one is about to write is what it read.
   const alone = <T>(work: () => Promise<T>): Promise<T> => {
-    const next = last.then(work, work);
-    last = next.catch(() => undefined);
+    const turn = () => (o.device.alone ? new Promise<T>((yes, no) => void o.device.alone!(() => work().then(yes, no)).catch(no)) : work());
+    const next = (turns.get(o.device) ?? Promise.resolve()).then(turn);
+    turns.set(o.device, next.catch(() => undefined));
     return next;
   };
 
@@ -282,16 +392,18 @@ export function createKeys(o: KeysOptions): Keys {
     const bytes = fromB64url(k.root, KEY_BYTES)!;
     return { id: k.id, bytes, derive: (name) => appKey(bytes, name) };
   };
-  const held = (l: Local) => l.keys.find((k) => k.id === l.current) ?? null;
-  const older = (l: Local) => l.keys.filter((k) => k.id !== l.current).map(rootKey);
-  /** The key added to what this device has: never over another with its id. */
-  const withKey = (l: Local, id: string, root: Bytes): Local => {
-    const there = l.keys.find((k) => k.id === id);
-    if (there && there.root !== b64url(root)) throw new KeysError("mismatch", { message: "two different keys under one id" });
-    return there ? l : { ...l, keys: [...l.keys, { id, root: b64url(root) }] };
+  const rootOf = (l: Local, id: string): Bytes | null => {
+    const k = l.keys.find((x) => x.id === id);
+    return k ? fromB64url(k.root, KEY_BYTES) : null;
   };
-  /** A key the app brought, when the account went another way: it may have sealed something, so it stays, once. */
-  const beside = (l: Local, id: string, root: Bytes): Local => (l.keys.some((k) => k.root === b64url(root)) ? l : withKey(l, id, root));
+  const held = (l: Local) => l.keys.find((k) => k.id === l.current) ?? null;
+  /** The key added to what this device has; `unused` until it is known to be somebody's. */
+  const withKey = (l: Local, id: string, root: Bytes, unused = false): Local => {
+    if (!l.keys.some((k) => k.id === id)) return { ...l, keys: [...l.keys, { id, root: b64url(root), ...(unused ? { unused: true as const } : {}) }] };
+    return unused ? l : { ...l, keys: l.keys.map((k) => (k.id === id ? { id, root: k.root } : k)) };
+  };
+  /** The same, and it is the account's. */
+  const using = (l: Local, id: string, root: Bytes): Local => ({ ...withKey(l, id, root), current: id });
 
   // MARK: The server
 
@@ -325,8 +437,26 @@ export function createKeys(o: KeysOptions): Keys {
     }
   };
 
-  const isRoot = async (root: Bytes, k: { keyId: string; check: string }) => (await checkOf(await rootProof(root, { userId, keyId: k.keyId }))) === k.check;
-  const proofOf = async (root: Bytes, keyId: string) => b64url(await rootProof(root, { userId, keyId }));
+  const proofOf = async (root: Bytes) => b64url(await rootProof(root, userId));
+
+  // MARK: A server that went back in time
+
+  /** It says less than this device has seen it say: a backup took its place. */
+  const behind = (l: Local, s: Status) => l.seen !== null && s.change < l.seen.change;
+  const seenOf = (s: Status): Local["seen"] => ({ change: s.change, at: s.now, code: s.key?.code?.id ?? null });
+  /** What the server says, remembered when there is news. One that went back isn't, until this device changes something there on purpose. */
+  const told = async (l: Local, s: Status): Promise<Local> => (behind(l, s) || l.seen?.change === s.change || !l.keys.length ? l : save({ ...l, seen: seenOf(s) }));
+  /**
+   * The key in use here is nowhere on the server, which went back and has had the one it shows since before: it was given
+   * this one, and lost it. So the account's key is still this one, and nothing is done with a server that doesn't know.
+   */
+  const forgotten = (l: Local, s: Status) =>
+    behind(l, s) && held(l) !== null && s.key !== null && s.key.since <= l.seen!.at && !keysOf(s).some((k) => k.keyId === l.current);
+  /** Whether the account's key has a recovery code, and it is the last one: a server that went back may show one that was replaced. */
+  const hasCode = (l: Local, s: Status): boolean => {
+    const code = s.key?.code ?? null;
+    return code !== null && (!behind(l, s) || code.id === l.seen!.code || code.createdAt > l.seen!.at);
+  };
 
   // MARK: The person's cloud
 
@@ -337,15 +467,27 @@ export function createKeys(o: KeysOptions): Keys {
     halves: Half[];
     /** Those that are of a copy the server has, of the account's key or of one given up, proven by the copy's check. */
     fitting: Half[];
+    /** Why it couldn't be read. */
+    problem: string | null;
   }
+
+  /** What a cloud answers, or `timeout` when it doesn't: nothing else has to wait with it. */
+  const patiently = <T>(work: Promise<T>): Promise<T> =>
+    new Promise((yes, no) => {
+      const timer = setTimeout(() => no(saying("timeout", "the person's cloud didn't answer")), patienceMs);
+      work.then(yes, no).finally(() => clearTimeout(timer));
+    });
+
+  const proofOfHalf = async (h: Half) => b64url(await halfProof(h.personal, { userId, keyId: h.keyId, id: h.id }));
+
   /** The halves there, and how they stand against the copies the server has. Nothing is released to find out. */
   const halvesOf = async (s: Status): Promise<Found> => {
-    if (!cloud) return { seen: { state: "no-store" }, halves: [], fitting: [] };
+    if (!cloud) return { seen: { state: "no-store" }, halves: [], fitting: [], problem: null };
     let entries: { id: string; text: string }[];
     try {
-      entries = await cloud.list(await account);
-    } catch {
-      return { seen: { state: "unreadable" }, halves: [], fitting: [] };
+      entries = await patiently(cloud.list(await account));
+    } catch (e) {
+      return { seen: { state: "unreadable" }, halves: [], fitting: [], problem: wordOf(e) };
     }
     const halves: Half[] = [];
     const fitting: Half[] = [];
@@ -353,49 +495,62 @@ export function createKeys(o: KeysOptions): Keys {
       const h = await readHalf(e.text);
       if (!h) continue;
       halves.push(h);
-      const copy = [s.key, ...s.givenUp].find((k) => k?.keyId === h.keyId)?.copies.find((c) => c.id === h.id && c.version === h.version);
+      const copy = keysOf(s).find((k) => k.keyId === h.keyId)?.copies.find((c) => c.id === h.id && c.version === h.version);
       // The right names with another half would look like a way back that isn't: the check tells.
       if (copy && (await checkOf(await halfProof(h.personal, { userId, keyId: h.keyId, id: h.id }))) === copy.check) fitting.push(h);
     }
     const matching = fitting.filter((h) => h.keyId === s.key?.keyId).map((h) => h.id);
-    return { seen: { state: "read", matching, others: halves.length - matching.length, damaged: entries.length - halves.length }, halves, fitting };
+    return {
+      seen: {
+        state: "read", matching, earlier: fitting.length - matching.length, others: halves.length - fitting.length,
+        recent: halves.filter((h) => !fitting.includes(h) && underWay(h.madeAt, s.now)).length, damaged: entries.length - halves.length,
+      },
+      halves, fitting, problem: null,
+    };
   };
 
   /** A half put in the cloud and read back from it: `there` to the letter, `unseen` when it was taken but doesn't show yet, `refused`. */
-  const place = async (copy: MadeCopy): Promise<"there" | "unseen" | "refused"> => {
-    if (!cloud) return "refused";
+  const place = async (copy: MadeCopy): Promise<{ at: "there" | "unseen" | "refused"; why: unknown }> => {
+    if (!cloud) return { at: "refused", why: null };
     const tag = await account;
     try {
-      await cloud.add(tag, { id: copy.id, text: copy.entry });
-    } catch {
-      return "refused";
+      await patiently(cloud.add(tag, { id: copy.id, text: copy.entry }));
+    } catch (why) {
+      // One that didn't answer may have taken it: the same half is tried again later.
+      return { at: wordOf(why) === "timeout" ? "unseen" : "refused", why };
     }
     try {
-      return (await cloud.list(tag)).some((e) => e.id === copy.id && e.text === copy.entry) ? "there" : "unseen";
-    } catch {
-      return "unseen";
+      if ((await patiently(cloud.list(tag))).some((e) => e.id === copy.id && e.text === copy.entry)) return { at: "there", why: null };
+    } catch (why) {
+      return { at: "unseen", why };
     }
+    return { at: "unseen", why: saying("pending", "the person's cloud took the half and doesn't show it yet") };
   };
   /**
-   * Takes a half back out of the cloud. Only one whose copy the server just said it doesn't have: one it refused, or
-   * destroyed. When it isn't sure, the half stays: it opens nothing alone, and `strays` clears it in a week.
+   * Takes a half out of the cloud: only one whose copy the server has just refused, or says that it destroyed. Any other
+   * stays, since alone it opens nothing.
    */
   const takeOut = async (id: string): Promise<void> => {
     try {
-      await cloud?.remove(await account, id);
+      if (cloud) await patiently(cloud.remove(await account, id));
     } catch {
       // It stays, then.
     }
   };
 
-  const newCopy = async (root: Bytes, keyId: string, version: number, madeAt: number): Promise<MadeCopy> => {
+  /** Takes out what is left in the cloud of the copies that were destroyed. */
+  const clear = async (found: Found, s: Status): Promise<void> => {
+    for (const id of strays(found.halves.map((h) => h.id), keysOf(s).flatMap((k) => k.copies.map((c) => c.id)), s.ended)) await takeOut(id);
+  };
+
+  const newCopy = async (root: Bytes, key: string, version: number, madeAt: number): Promise<MadeCopy> => {
     const [id, personal, server] = [newId(), newKey(), newKey()];
-    const p = { userId, keyId, id, version };
+    const p = { userId, keyId: key, id, version };
     return {
       id,
       version,
       place: cloud!.place,
-      entry: await writeHalf({ keyId, id, version, madeAt, personal }),
+      entry: await writeHalf({ keyId: key, id, version, madeAt, personal }),
       half: b64url(server),
       proof: b64url(await halfProof(personal, p)),
       sealed: await sealWithHalves(root, personal, server, p),
@@ -404,10 +559,10 @@ export function createKeys(o: KeysOptions): Keys {
   const wire = ({ id, place: at, half, proof, sealed }: MadeCopy) => ({ id, place: at, half, proof, sealed });
 
   /** What the server says it kept, opened with the half the cloud gave back: only then is the copy counted on. */
-  const prove = async (kept: unknown, copy: MadeCopy, keyId: string, root: Bytes): Promise<void> => {
+  const prove = async (kept: unknown, copy: MadeCopy, key: string, root: Bytes): Promise<void> => {
     const k = kept as { half?: unknown; sealed?: unknown } | null;
     const [mine, server] = [await readHalf(copy.entry), fromB64url(k?.half, KEY_BYTES)];
-    const opened = mine && server && typeof k?.sealed === "string" ? await openWithHalves(k.sealed, mine.personal, server, { userId, keyId, id: copy.id, version: copy.version }) : null;
+    const opened = mine && server && typeof k?.sealed === "string" ? await openWithHalves(k.sealed, mine.personal, server, { userId, keyId: key, id: copy.id, version: copy.version }) : null;
     if (!opened || !same(opened, root)) throw new KeysError("bad_response", { message: "the server kept something else than the copy it was given" });
   };
 
@@ -417,48 +572,49 @@ export function createKeys(o: KeysOptions): Keys {
    * The key being made, taken to the server: its half in the cloud first, so a copy the server has is one that opens.
    * Only called while the server doesn't have the key.
    */
-  const commitKey = async (l: Local): Promise<{ local: Local; status: Status }> => {
+  const commitKey = async (l: Local): Promise<Known> => {
     let m = l.making as Extract<Making, { what: "key" }>;
     const root = fromB64url(m.root, KEY_BYTES)!;
-    if (m.copy && (await place(m.copy)) !== "there") {
-      // Nowhere to put it now: the key goes without a copy, and one is added at the next start.
+    if (m.copy && (await place(m.copy)).at !== "there") {
+      // Nowhere to put it now: the key goes without a copy, and one is added right after, or at the next start.
       m = { ...m, copy: null };
       l = await save({ ...l, making: m });
     }
     let answer: Record<string, unknown>;
     try {
-      answer = await call("POST", "/key", { keyId: m.keyId, proof: await proofOf(root, m.keyId), copy: m.copy && wire(m.copy), code: null, replaces: m.replaces });
+      answer = await call("POST", "/key", { proof: await proofOf(root), copy: m.copy && wire(m.copy), code: null, replaces: m.replaces });
     } catch (e) {
       // Refused: this one is over. A conflict isn't said to be until the server is looked at again.
       if (e instanceof KeysError && REFUSED.includes(e.reason) && e.reason !== "conflict") {
         if (m.copy) await takeOut(m.copy.id);
-        await save({ ...(m.brought ? beside(l, m.keyId, root) : l), making: null });
+        await save({ ...(m.brought ? withKey(l, m.keyId, root) : l), making: null });
       }
       throw e;
     }
     if (m.copy) await prove(answer.copy, m.copy, m.keyId, root);
     const status = checked(answer.status);
-    return { local: await save({ ...withKey(l, m.keyId, root), current: m.keyId, making: null }), status };
+    return { local: await save({ ...using(l, m.keyId, root), making: null }), status };
   };
 
-  const makeKey = async (l: Local, s: Status, k: { id: string; root: Bytes; brought: boolean; replaces: string | null }) => {
-    const copy = cloud ? await newCopy(k.root, k.id, 1, s.now) : null;
-    return commitKey(await save({ ...l, making: { what: "key", keyId: k.id, root: b64url(k.root), brought: k.brought, replaces: k.replaces, copy } }));
+  const makeKey = async (l: Local, s: Status, root: Bytes, k: { brought: boolean; replaces: string | null }): Promise<Known> => {
+    const id = await keyId(root, userId);
+    const copy = cloud ? await newCopy(root, id, 1, s.now) : null;
+    return commitKey(await save({ ...l, making: { what: "key", keyId: id, root: b64url(root), brought: k.brought, replaces: k.replaces, copy } }));
   };
 
   /** The copy being made, taken to the server. Sent twice, it is answered the same: what the server kept, to be proven. */
-  const commitCopy = async (l: Local): Promise<{ local: Local; status: Status }> => {
+  const commitCopy = async (l: Local, ending: Ending): Promise<Known> => {
     const m = l.making as Extract<Making, { what: "copy" }>;
-    const root = fromB64url(l.keys.find((k) => k.id === m.keyId)!.root, KEY_BYTES)!;
-    const at = await place(m.copy);
+    const root = rootOf(l, m.keyId)!;
+    const { at, why } = await place(m.copy);
     if (at !== "there") {
       // One that was taken but doesn't show yet is waited for: the next start goes on with this same copy.
       if (at === "refused") await save({ ...l, making: null });
-      throw new KeysError("personal_failed", { message: "the half couldn't be put in the person's cloud" });
+      throw new KeysError("personal_failed", { message: "the half couldn't be put in the person's cloud", cause: why });
     }
     let answer: Record<string, unknown>;
     try {
-      answer = await call("POST", "/copies", { keyId: m.keyId, proof: await proofOf(root, m.keyId), version: m.copy.version, copy: wire(m.copy), end: m.end, when: m.when });
+      answer = await call("POST", "/copies", { proof: await proofOf(root), version: m.copy.version, copy: wire(m.copy), ...ending });
     } catch (e) {
       if (e instanceof KeysError && REFUSED.includes(e.reason)) {
         await takeOut(m.copy.id);
@@ -470,61 +626,58 @@ export function createKeys(o: KeysOptions): Keys {
     return { local: await save({ ...l, making: null }), status: checked(answer.status) };
   };
 
-  /** A copy with new halves, beside the others; those in `end` go. Tried again over what another device changed meanwhile. */
-  const addCopy = async (l: Local, s: Status, end: string[] | "all", when: "later" | "now"): Promise<{ local: Local; status: Status }> => {
-    const keyId = s.key!.keyId;
-    const root = fromB64url(l.keys.find((k) => k.id === keyId)!.root, KEY_BYTES)!;
+  /** A copy with new halves, beside the others; those in `ending` go. Tried again over what another device changed meanwhile. */
+  const addCopy = async (l: Local, s: Status, ending: Ending = NOTHING): Promise<Known> => {
+    const id = s.key!.keyId;
+    const root = rootOf(l, id)!;
     for (let i = 1; ; i += 1) {
-      const copy = await newCopy(root, keyId, s.key!.version + 1, s.now);
-      l = await save({ ...l, making: { what: "copy", keyId, copy, end, when } });
+      const copy = await newCopy(root, id, s.key!.version + 1, s.now);
+      l = await save({ ...l, making: { what: "copy", keyId: id, copy } });
       try {
-        return await commitCopy(l);
+        return await commitCopy(l, ending);
       } catch (e) {
         if (!(e instanceof KeysError) || e.reason !== "conflict" || i === TRIES) throw e;
         [l, s] = [await load(), await look()];
-        if (s.key?.keyId !== keyId) throw e;
+        if (s.key?.keyId !== id) throw e;
       }
     }
   };
 
   /**
    * Finishes what a start before this one left halfway, or drops it when the account went another way. A copy that
-   * can't be finished now stays under way for the next start: a key in hand never waits for it.
+   * can't be finished now stays under way for the next start: a key in hand never waits for it. What the app was told
+   * had failed isn't done now: a rotation is finished by adding its copy, and ends no other. The half of what is dropped
+   * stays in the cloud unless it is sure that its copy will never be there: alone it opens nothing.
    */
-  const settle = async (l: Local, s: Status): Promise<{ local: Local; status: Status }> => {
+  const settle = async (l: Local, s: Status): Promise<Known> => {
     for (let i = 1; l.making && i <= TRIES; i += 1) {
       const m = l.making;
       try {
         if (m.what === "copy") {
-          const mine = s.key?.keyId === m.keyId;
+          const key = s.key?.keyId === m.keyId ? s.key : null;
           // Sent again even when it is there: only the answer says what was kept, and nobody has seen it.
-          if (mine && (s.key!.copies.some((c) => c.id === m.copy.id) || s.key!.version === m.copy.version - 1)) {
-            ({ local: l, status: s } = await commitCopy(l));
+          if (key && (key.copies.some((c) => c.id === m.copy.id) || key.version === m.copy.version - 1)) {
+            ({ local: l, status: s } = await commitCopy(l, NOTHING));
           } else {
-            await takeOut(m.copy.id);
             l = await save({ ...l, making: null });
           }
           continue;
         }
         const root = fromB64url(m.root, KEY_BYTES)!;
-        let there: KeyStatus | null = null;
-        for (const k of [s.key, ...s.givenUp]) if (k && !there && (await isRoot(root, k))) there = k;
+        const there = keysOf(s).find((k) => k.keyId === m.keyId);
         if (there) {
           // It got there, and only the answer was lost: from here on the key is this device's, and its copy is proven
-          // like any other. Or another device brought the same key first, under an id of its own.
-          const [own, copy] = [there === s.key, there.keyId === m.keyId ? m.copy : null];
-          l = await save({
-            ...withKey(l, there.keyId, root),
-            current: own ? there.keyId : null,
-            making: own && copy ? { what: "copy", keyId: there.keyId, copy, end: [], when: "later" } : null,
-          });
+          // like any other. Or another device brought the same key first, and the copy isn't there: one is added later.
+          const own = there === s.key;
+          l = await save({ ...withKey(l, m.keyId, root), current: own ? m.keyId : null, making: own && m.copy ? { what: "copy", keyId: m.keyId, copy: m.copy } : null });
         } else if (m.replaces === null && s.key === null) {
           ({ local: l, status: s } = await commitKey(l));
         } else {
-          // Another device's key got there first; or this was a start over that never reached the server, which is asked
-          // for again or not at all. A key made here was never handed out.
-          if (m.copy) await takeOut(m.copy.id);
-          l = await save({ ...(m.brought ? beside(l, m.keyId, root) : l), making: null });
+          // Another device's first key got there before this one, which can't any more. Or this was a start over that hasn't
+          // reached the server: it is asked for again or not at all, but it may still be on its way. Its key is kept, and
+          // never handed out as one.
+          if (m.copy && m.replaces === null) await takeOut(m.copy.id);
+          l = await save({ ...withKey(l, m.keyId, root, !m.brought), making: null });
         }
       } catch (e) {
         if (!(e instanceof KeysError)) throw e;
@@ -541,103 +694,164 @@ export function createKeys(o: KeysOptions): Keys {
     return { local: l, status: s };
   };
 
+  // MARK: What is said to the app
+
+  /** The account's other keys: those the server can still bring back, the last one given up first, and those only this device has. */
+  const olderOf = (l: Local, s: Status | null, found: Found | null): OlderKey[] => {
+    const there = (s?.givenUp ?? []).filter((k) => k.keyId !== l.current);
+    const here = l.keys.filter((k) => k.id !== l.current && !k.unused && !there.some((t) => t.keyId === k.id)).reverse();
+    return [
+      ...there.map((k): OlderKey => {
+        const mine = l.keys.find((x) => x.id === k.keyId);
+        return { id: k.keyId, key: mine ? rootKey(mine) : null, until: k.endsAt, half: !!found?.fitting.some((h) => h.keyId === k.keyId), code: k.code !== null };
+      }),
+      ...here.map((k): OlderKey => ({ id: k.id, key: rootKey(k), until: null, half: false, code: false })),
+    ];
+  };
+
+  const locked = async (l: Local, s: Status, found: Found, why: LockedReason): Promise<Opened> => {
+    l = await told(l, s);
+    return { state: "locked", why, problem: behind(l, s) ? "behind" : null, personalProblem: found.problem, code: keysOf(s).some((k) => k.code !== null), older: olderOf(l, s, found) };
+  };
+
+  /** Says that the halves of the copies in use are here and good, once a day: or they would look like copies nobody uses. */
+  const sayUsed = async (s: Status, found: Found): Promise<void> => {
+    for (const c of s.key!.copies) {
+      const half = found.fitting.find((h) => h.id === c.id && h.keyId === s.key!.keyId);
+      if (!half || c.endsAt !== null || s.now - Math.max(c.createdAt, c.releasedAt ?? 0, c.usedAt ?? 0) < DAY) continue;
+      try {
+        await call("POST", "/used", { id: c.id, proof: await proofOfHalf(half) });
+      } catch (e) {
+        // It says so tomorrow, then.
+        if (!(e instanceof KeysError)) throw e;
+      }
+    }
+  };
+
+  /** The key is here. Its copies are looked after too, but nothing that goes wrong with them may stand in its way. */
+  const ready = async (l: Local, s: Status | null, how: Extract<Opened, { state: "open" }>["how"], o2: { found?: Found; problem?: string } = {}): Promise<Opened> => {
+    let personal: Personal = cloud ? "failed" : "none";
+    let personalProblem: string | null = null;
+    let found = o2.found ?? null;
+    if (s?.key && cloud) {
+      try {
+        found ??= await halvesOf(s);
+        personalProblem = found.problem;
+        // One under way is finished before another is made, or a cloud that is slow to show them would fill up.
+        const next = l.making ? "leave" : copyStep({ halves: found.seen, copies: s.key.copies, now: s.now });
+        if (next === "leave") personalProblem ??= "pending";
+        else {
+          if (next === "add") ({ local: l, status: s } = await addCopy(l, s));
+          else await sayUsed(s, found);
+          personal = next === "add" ? "added" : "kept";
+          // A copy works, so what is left of those that were destroyed can go.
+          await clear(found, s);
+        }
+      } catch (e) {
+        if (!(e instanceof KeysError) || e.reason === "storage_failed") throw e;
+        personalProblem = e.reason === "personal_failed" ? wordOf(e.cause) : e.reason;
+        l = await load();
+      }
+    } else if (cloud && !s) {
+      personal = "unknown";
+    }
+    if (s) l = await told(l, s);
+    return {
+      state: "open", key: rootKey(held(l)!), how, checked: s !== null, problem: o2.problem ?? (s && behind(l, s) ? "behind" : null),
+      personal, personalProblem, code: s ? hasCode(l, s) : l.seen ? l.seen.code !== null : null, older: olderOf(l, s, found), check: null,
+    };
+  };
+
   // MARK: Opening
 
   /** The keys behind those halves: each half's copy asked for with the proof of holding it, and opened with both. */
-  const release = async (s: Status, halves: Half[]): Promise<{ id: string; root: Bytes }[]> => {
+  const release = async (halves: Half[]): Promise<{ id: string; root: Bytes }[]> => {
     const asked = halves.slice(0, MAX_ASKED);
-    const answer = await call("POST", "/release", {
-      copies: await Promise.all(asked.map(async (h) => ({ id: h.id, proof: b64url(await halfProof(h.personal, { userId, keyId: h.keyId, id: h.id })) }))),
-      codes: [],
-    });
+    const answer = await call("POST", "/release", { copies: await Promise.all(asked.map(async (h) => ({ id: h.id, proof: await proofOfHalf(h) }))), codes: [] });
     const got = list(answer.copies) ?? [];
     const out: { id: string; root: Bytes }[] = [];
     for (const h of asked) {
       const c = got.find((x) => x.id === h.id);
       const server = fromB64url(c?.half, KEY_BYTES);
       if (!server || typeof c?.sealed !== "string") continue;
-      // Every field but half B and the seal is the half's own, from the person's cloud: the server can't say which copy this is.
+      // Every field but half B and the seal is the half's own, from the person's cloud: the server can't say which copy
+      // this is, and the key's id, which comes from the key, says that it is the one the half was made for.
       const root = await openWithHalves(c.sealed, h.personal, server, { userId, keyId: h.keyId, id: h.id, version: h.version });
-      const key = [s.key, ...s.givenUp].find((k) => k?.keyId === h.keyId);
-      if (root && key && (await isRoot(root, key)) && !out.some((k) => k.id === h.keyId)) out.push({ id: h.keyId, root });
+      if (root && (await keyId(root, userId)) === h.keyId && !out.some((k) => k.id === h.keyId)) out.push({ id: h.keyId, root });
     }
     return out;
   };
 
-  /** The key is here. Its copies are looked after too, but nothing that goes wrong with them may stand in its way. */
-  const ready = async (l: Local, s: Status | null, how: Extract<Opened, { state: "open" }>["how"], found?: Found): Promise<Opened> => {
-    let personal: Extract<Opened, { state: "open" }>["personal"] = cloud ? "failed" : "none";
-    if (s?.key && cloud) {
-      try {
-        const { seen, halves } = found ?? (await halvesOf(s));
-        // One under way is finished before another is made, or a cloud that is slow to show them would fill up.
-        const next = l.making ? "leave" : copyStep({ halves: seen, copies: s.key.copies, now: s.now });
-        if (next === "add") ({ local: l, status: s } = await addCopy(l, s, [], "later"));
-        if (next !== "leave") {
-          personal = next === "add" ? "added" : "kept";
-          // A copy works, so the halves that open nothing any more can go: those of this account's keys. One of a key
-          // this server never had may be another server's, that has the same people: it isn't this one's to judge.
-          const keys = [s.key, ...s.givenUp].filter((k) => k !== null);
-          const mine = halves.filter((h) => keys.some((k) => k.keyId === h.keyId));
-          for (const id of strays(mine, keys.flatMap((k) => k.copies.map((c) => c.id)), s.now)) await takeOut(id);
-        }
-      } catch (e) {
-        if (!(e instanceof KeysError) || e.reason === "storage_failed") throw e;
-        l = await load();
-      }
-    }
-    return { state: "open", key: rootKey(held(l)!), how, checked: s !== null, personal, code: s ? s.key?.code != null : null, older: older(l) };
-  };
+  interface How {
+    create: boolean;
+    adopt: { id: string; root: Bytes } | null;
+  }
 
-  const decide = async (l: Local, s: Status, how: { create: boolean; adopt: Bytes | null }): Promise<Opened> => {
-    const mine = held(l);
-    const root = mine ? fromB64url(mine.root, KEY_BYTES)! : how.adopt;
+  const decide = async (l: Local, s: Status, { create, adopt }: How): Promise<Opened> => {
+    if (forgotten(l, s)) {
+      if (adopt && !rootOf(l, adopt.id)) l = await save(withKey(l, adopt.id, adopt.root));
+      return { state: "open", key: rootKey(held(l)!), how: "here", checked: false, problem: "behind", personal: cloud ? "unknown" : "none", personalProblem: null, code: null, older: olderOf(l, s, null), check: null };
+    }
+    // The account's key may be an earlier one here: another device took it back, or the server was another for a while.
+    const back = s.key && l.current !== s.key.keyId ? rootOf(l, s.key.keyId) : null;
+    if (back) l = await save(using(l, s.key!.keyId, back));
+    let mine = held(l);
+    // The account went on to another key: from now on the one here is an earlier one, whatever comes next. The other may be
+    // the one the app brings.
+    if (mine && s.key && mine.id !== s.key.keyId) {
+      l = await save({ ...l, current: null });
+      if (adopt?.id === s.key.keyId) mine = null;
+    }
     const found = await halvesOf(s);
-    const { seen, fitting } = found;
-    const here = !root ? "none" : s.key && (await isRoot(root, s.key)) ? "same" : "other";
-    // The account went on to a key this device doesn't have: from now on the one here is an earlier one, whatever comes next.
-    if (mine && s.key && here === "other") l = await save({ ...l, current: null });
-    const next = step({ here, account: s.key ? "key" : "none", halves: seen, create: how.create });
+    // The app's own key is the first of an account that has none; not of one whose cloud says that it had another.
+    const strange = found.seen.state === "read" && (found.seen.damaged > 0 || found.halves.some((h) => h.keyId !== adopt?.id));
+    const own = mine ? { id: mine.id, root: fromB64url(mine.root, KEY_BYTES)! } : adopt && (s.key || !strange) ? adopt : null;
+    // And when the account has another, the app's stays here, among the older ones.
+    if (adopt && adopt.id !== (s.key?.keyId ?? own?.id) && !rootOf(l, adopt.id)) l = await save(withKey(l, adopt.id, adopt.root));
+    const here = !own ? "none" : own.id === s.key?.keyId ? "same" : "other";
+    const next = step({ here, account: s.key ? "key" : "none", halves: found.seen, create });
     switch (next.do) {
-      case "use": {
-        const id = s.key!.keyId;
-        if (l.current !== id) l = await save({ ...withKey(l, id, root!), current: id });
-        return ready(l, s, mine ? "here" : "adopted", found);
-      }
+      case "use":
+        if (l.current !== own!.id) l = await save(using(l, own!.id, own!.root));
+        return ready(l, s, mine ? "here" : "adopted", { found });
       case "publish": {
-        // The server lost it, or the app brings one. A key that had an id keeps it: what it sealed names it.
-        const made = await makeKey(l, s, { id: mine?.id ?? newId(), root: root!, brought: true, replaces: null });
-        return ready(made.local, made.status, mine ? "here" : "adopted");
+        // The server lost it, and is told so to the app; or the app brings one.
+        const made = await makeKey(l, s, own!.root, { brought: true, replaces: null });
+        return mine ? ready(made.local, made.status, "here", { problem: "behind" }) : ready(made.local, made.status, "adopted");
       }
       case "create": {
-        const made = await makeKey(l, s, { id: newId(), root: newKey(), brought: false, replaces: null });
+        const made = await makeKey(l, s, newKey(), { brought: false, replaces: null });
         return ready(made.local, made.status, "created");
       }
       case "empty":
-        return { state: "empty" };
+        return { state: "empty", older: olderOf(l, s, found) };
       case "release": {
         // The account's own first; those of keys given up come along if there is room.
-        const own = (h: Half) => next.copies.includes(h.id);
-        const opened = await release(s, [...fitting.filter(own), ...fitting.filter((h) => !own(h))]);
+        const its = (h: Half) => next.copies.includes(h.id);
+        const opened = await release([...found.fitting.filter(its), ...found.fitting.filter((h) => !its(h) && !rootOf(l, h.keyId))]);
         for (const k of opened) l = withKey(l, k.id, k.root);
-        if (opened.some((k) => k.id === s.key!.keyId)) return ready(await save({ ...l, current: s.key!.keyId }), s, "restored", found);
+        if (opened.some((k) => k.id === s.key!.keyId)) return ready(await save({ ...l, current: s.key!.keyId }), s, "restored", { found });
         if (opened.length) l = await save(l);
-        return { state: "locked", why: "mismatch", code: s.key!.code !== null, older: older(l) };
+        return locked(l, s, found, "mismatch");
       }
       case "locked":
-        return { state: "locked", why: next.why, code: s.key!.code !== null, older: older(l) };
+        return locked(l, s, found, next.why);
       case "wait":
-        // Only when the server can't be read, and it was.
-        throw new KeysError("offline");
+        // The server was read, so it is another device making the account's first key: there will be one in a moment.
+        throw new KeysError("under_way", { passing: true, message: "another device is making the account's first key" });
     }
   };
 
+  type Work = (l: Local, s: Status) => Promise<Opened>;
+  /** What this device has and the server says, as they are: for when another device changed the account in between. */
+  const asIs: Work = (l, s) => decide(l, s, { create: false, adopt: null });
+
   /**
    * Runs `work` with what this device has and what the server says, and turns what can't be done now into a state. When
-   * another device changes the account in between, `again` runs over what that left (`work` itself unless told). With
-   * `inHand`, a server that can't be read leaves the key this device has, unchecked.
+   * another device changes the account in between, `again` runs over what that left. With `inHand`, a server that can't
+   * be read, or a session that ended, leaves the key this device has, unchecked.
    */
-  const opening = (work: (l: Local, s: Status) => Promise<Opened>, { again = work, inHand = false } = {}): Promise<Opened> =>
+  const opening = (work: Work, { again = work, inHand = false } = {}): Promise<Opened> =>
     alone(async () => {
       try {
         let { local, status } = await settle(await load(), await look());
@@ -653,33 +867,47 @@ export function createKeys(o: KeysOptions): Keys {
       } catch (e) {
         if (!(e instanceof KeysError)) throw e;
         const l = e.reason === "storage_failed" ? EMPTY : await load();
-        if (e.reason === "reauth_needed") return { state: "sign-in", older: older(l) };
-        if (!e.passing) throw e;
+        if (e.reason === "reauth_needed") return { state: "sign-in", older: olderOf(l, null, null) };
+        if (!e.passing && e.reason !== "unauthorized") throw e;
         const next = step({ here: inHand && held(l) ? "other" : "none", account: "unknown", halves: { state: "unreadable" }, create: false });
-        return next.do === "use" ? ready(l, null, "here") : { state: "later", reason: e.reason, retryAfter: e.retryAfter, older: older(l) };
+        if (next.do === "use") return ready(l, null, "here", { problem: e.reason });
+        const older = olderOf(l, null, null);
+        return e.reason === "unauthorized" ? { state: "sign-in", older } : { state: "later", reason: e.reason, retryAfter: e.retryAfter, older };
       }
     });
 
   /** For what needs the account's key on this device: it, and the server's status. */
-  const withRoot = async (): Promise<{ local: Local; status: Status; key: KeyStatus; root: Bytes }> => {
+  const withRoot = async (): Promise<Known & { key: KeyStatus; root: Bytes }> => {
     const { local, status } = await settle(await load(), await look());
-    const mine = held(local);
-    const root = mine && fromB64url(mine.root, KEY_BYTES);
-    if (!root || !status.key || !(await isRoot(root, status.key))) throw new KeysError("no_key", { message: "this device doesn't have the account's key: open() first" });
-    return { local, status, key: status.key, root };
+    const root = status.key && local.current === status.key.keyId ? rootOf(local, status.key.keyId) : null;
+    if (!root) throw new KeysError("no_key", { message: "this device doesn't have the account's key: open() first" });
+    return { local, status, key: status.key!, root };
   };
 
   return {
-    open: ({ create = true, adopt } = {}) => {
-      if (adopt && adopt.length !== KEY_BYTES) throw new TypeError("a root key is 32 bytes");
-      return opening((l, s) => decide(l, s, { create, adopt: adopt ? new Uint8Array(adopt) : null }), { inHand: true });
+    async open(how) {
+      if (typeof how?.create !== "boolean") throw new TypeError("open({ create }): whether a first key may be made. False for an account that has sealed data already");
+      if (how.adopt && how.adopt.length !== KEY_BYTES) throw new TypeError("a root key is 32 bytes");
+      const root = how.adopt ? new Uint8Array(how.adopt) : null;
+      const adopt = root && { id: await keyId(root, userId), root };
+      const asked = () => opening((l, s) => decide(l, s, { create: how.create, adopt }), { inHand: true });
+      const l = await load();
+      const mine = held(l);
+      if (!mine) return asked();
+      // The key is here, and nobody has to say so first: not a network that swallows the request, nor a cloud that hangs.
+      const check = asked();
+      check.catch(() => undefined);
+      return {
+        state: "open", key: rootKey(mine), how: "here", checked: false, problem: null, personal: cloud ? "unknown" : "none", personalProblem: null,
+        code: l.seen ? l.seen.code !== null : null, older: olderOf(adopt ? withKey(l, adopt.id, adopt.root) : l, null, null), check,
+      };
     },
 
     async restore(typed) {
       const read = await readCode(typed);
       if (!read.ok) throw new KeysError(read.reason);
       return opening(async (l, s) => {
-        const keys = [s.key, ...s.givenUp].filter((k): k is KeyStatus & { code: NonNullable<KeyStatus["code"]> } => !!k?.code).slice(0, MAX_ASKED);
+        const keys = keysOf(s).filter((k): k is KeyStatus & { code: NonNullable<KeyStatus["code"]> } => k.code !== null).slice(0, MAX_ASKED);
         if (!keys.length) throw new KeysError("no_code", { message: "the account has no recovery code" });
         const at = (k: (typeof keys)[number]) => ({ userId, keyId: k.keyId, id: k.code.id, version: k.code.version });
         const answer = await call("POST", "/release", {
@@ -691,15 +919,15 @@ export function createKeys(o: KeysOptions): Keys {
         for (const k of keys) {
           const sealed = got.find((c) => c.id === k.code.id)?.sealed;
           const root = typeof sealed === "string" ? await openWithCode(sealed, read.symbols, at(k)) : null;
-          if (!root || !(await isRoot(root, k))) continue;
+          if (!root || (await keyId(root, userId)) !== k.keyId) continue;
           opened.push(k.keyId);
           l = withKey(l, k.keyId, root);
         }
         if (!opened.length) throw new KeysError("code_wrong", { message: "no key of the account opens with this code" });
         const own = s.key && opened.includes(s.key.keyId) ? s.key.keyId : null;
         l = await save(own ? { ...l, current: own } : l);
-        // The code of a key given up opens that one, kept beside; the account's own is still to be opened another way.
-        return own ? ready(l, s, "code") : decide(l, s, { create: false, adopt: null });
+        // The code of a key given up opens that one, kept among the older; the account's own is still to be opened another way.
+        return own ? ready(l, s, "code") : asIs(l, s);
       });
     },
 
@@ -714,7 +942,8 @@ export function createKeys(o: KeysOptions): Keys {
               const p = { userId, keyId: key.keyId, id: newId(), version: key.version + 1 };
               const code = { id: p.id, proof: b64url(await codeProof(symbols, p)), sealed: await sealWithCode(root, symbols, p) };
               try {
-                checked((await call("POST", "/code", { keyId: p.keyId, proof: await proofOf(root, p.keyId), version: p.version, code })).status);
+                const status = checked((await call("POST", "/code", { proof: await proofOf(root), version: p.version, code })).status);
+                await save({ ...(await load()), seen: seenOf(status) });
                 return;
               } catch (e) {
                 if (!(e instanceof KeysError) || e.reason !== "conflict" || i === TRIES) throw e;
@@ -724,71 +953,95 @@ export function createKeys(o: KeysOptions): Keys {
       };
     },
 
-    rotate: ({ everywhere = false, now = false } = {}) =>
+    rotate: ({ everywhere = false, now = false, withoutCode = false } = {}) =>
       alone(async () => {
         const { local, status } = await withRoot();
-        const { seen, fitting } = await halvesOf(status);
-        if (seen.state !== "read") throw new KeysError("personal_failed", { message: "the person's cloud can't be read now" });
-        const after = await addCopy(local, status, everywhere ? "all" : seen.matching, now ? "now" : "later");
-        const left = [after.status.key!, ...after.status.givenUp].flatMap((k) => k.copies.map((c) => c.id));
-        // The halves whose other half was destroyed just now: they open nothing.
-        for (const h of fitting) if (!left.includes(h.id)) await takeOut(h.id);
+        if (now && !withoutCode && !hasCode(local, status)) throw new KeysError("no_code", { message: "the old half goes now and the new one may not have reached the cloud: save a recovery code first, or say withoutCode" });
+        const found = await halvesOf(status);
+        if (found.seen.state !== "read") throw new KeysError("personal_failed", { message: "the person's cloud can't be read now", cause: saying(found.problem ?? "none", "no cloud") });
+        // A key given up goes before its time only for who has it, so for the ones here.
+        const older = everywhere && now ? status.givenUp.flatMap((k) => rootOf(local, k.keyId) ?? []) : [];
+        const after = await addCopy(local, status, { end: everywhere ? "all" : found.seen.matching, when: now ? "now" : "later", drop: await Promise.all(older.map(proofOf)) });
+        await save({ ...after.local, seen: seenOf(after.status) });
+        await clear(found, after.status);
       }),
 
-    startOver: (key) => {
-      const root = key ? new Uint8Array(key.bytes) : newKey();
-      if (root.length !== KEY_BYTES) throw new TypeError("a root key is 32 bytes");
-      // If another device changes the key meanwhile, what it left is opened like any other: never given up in its turn.
-      const asIs = (l: Local, s: Status) => decide(l, s, { create: false, adopt: null });
+    async startOver(...given: unknown[]) {
+      if (given.length) throw new TypeError("startOver() makes a new key: takeBack(key) is what brings one back");
+      const root = newKey();
       return opening(async (l, s) => {
-        if (key && s.key && (await isRoot(root, s.key))) return asIs(await save({ ...withKey(l, s.key.keyId, root), current: s.key.keyId }), s);
-        const back = key && s.givenUp.find((k) => k.keyId === key.id);
-        if (back && s.key) {
-          const id = back.keyId;
-          const answer = await call("POST", "/key", { keyId: id, proof: await proofOf(root, id), copy: null, code: null, replaces: s.key.keyId });
-          return ready(await save({ ...withKey(l, id, root), current: id }), checked(answer.status), "here");
+        const made = await makeKey(l, s, root, { brought: false, replaces: s.key?.keyId ?? null });
+        return ready(await save({ ...made.local, seen: seenOf(made.status) }), made.status, "created");
+        // If another device changes the key meanwhile, what it left is opened like any other: never given up in its turn.
+      }, { again: asIs });
+    },
+
+    async takeBack(key) {
+      if (!(key?.bytes instanceof Uint8Array) || key.bytes.length !== KEY_BYTES) throw new TypeError("takeBack(key): one of `older` that has its key here, or the app's own 32 bytes");
+      const root = new Uint8Array(key.bytes);
+      return opening(async (l, s) => {
+        const id = await keyId(root, userId);
+        const was = rootOf(l, id) ? "here" : "adopted";
+        if (s.key?.keyId === id) return asIs(await save(using(l, id, root)), s);
+        if (s.key && s.givenUp.some((k) => k.keyId === id)) {
+          // It comes back as it was, with its copies and its code.
+          const status = checked((await call("POST", "/key", { proof: await proofOf(root), copy: null, code: null, replaces: s.key.keyId })).status);
+          return ready(await save({ ...using(l, id, root), seen: seenOf(status) }), status, was);
         }
-        const made = await makeKey(l, s, { id: newId(), root, brought: !!key, replaces: s.key?.keyId ?? null });
-        return ready(made.local, made.status, key ? "adopted" : "created");
+        const made = await makeKey(l, s, root, { brought: true, replaces: s.key?.keyId ?? null });
+        return ready(await save({ ...made.local, seen: seenOf(made.status) }), made.status, was);
       }, { again: asIs });
     },
 
     openOlder: () =>
-      alone(async () => {
-        let { local, status } = await settle(await load(), await look());
-        const wanted = (await halvesOf(status)).fitting.filter((h) => h.keyId !== status.key?.keyId && !local.keys.some((k) => k.id === h.keyId));
+      opening(async (l, s) => {
+        const wanted = (await halvesOf(s)).fitting.filter((h) => h.keyId !== s.key?.keyId && !rootOf(l, h.keyId));
         if (wanted.length) {
-          for (const k of await release(status, wanted)) local = withKey(local, k.id, k.root);
-          await save(local);
+          for (const k of await release(wanted)) l = withKey(l, k.id, k.root);
+          l = await save(l);
         }
-        return older(local);
-      }),
+        return asIs(l, s);
+      }, { inHand: true }),
 
     status: () => alone(look),
 
     forget: ({ evenIfLast = false } = {}) =>
       alone(async () => {
-        if (!evenIfLast) {
-          const local = await load();
-          if (local.keys.length || local.making) {
-            const status = await look().catch(() => null);
-            if (!status || local.making) return false;
-            const { fitting } = await halvesOf(status);
-            const back = (id: string) => fitting.some((h) => h.keyId === id) || [status.key, ...status.givenUp].some((k) => k?.keyId === id && k.code !== null);
-            if (!local.keys.every((k) => back(k.id))) return false;
+        const local = await load();
+        if (!evenIfLast && (local.keys.length || local.making)) {
+          let known: Known;
+          try {
+            known = await settle(local, await look());
+          } catch (e) {
+            if (!(e instanceof KeysError)) throw e;
+            return { done: false, last: [] };
           }
+          const { local: l, status: s } = known;
+          const { fitting, seen } = await halvesOf(s);
+          // A way back that ends is no way back: neither a copy that waits to go, nor a key that was given up.
+          const again = (id: string) => s.key?.keyId === id && (hasCode(l, s) || s.key.copies.some((c) => c.endsAt === null && fitting.some((h) => h.id === c.id)));
+          const lost = l.keys.filter((k) => !k.unused && !again(k.id)).map((k) => k.id);
+          if (lost.length) return { done: false, last: seen.state === "unreadable" && lost.every((id) => id === s.key?.keyId) ? [] : lost };
         }
         await save(EMPTY);
-        return true;
+        return { done: true };
       }),
 
     erase: () =>
       alone(async () => {
+        let s: Status | null = null;
+        try {
+          s = await look();
+        } catch (e) {
+          // The account is gone, or its session is: what a deletion leaves. Anything else isn't an answer, and waits.
+          if (!(e instanceof KeysError) || (e.reason !== "gone" && e.reason !== "unauthorized")) throw e;
+        }
+        if (s?.key) throw new KeysError("not_deleted", { message: "the server still has the account's key: delete the account first" });
         await save(EMPTY);
         if (!cloud) return;
         try {
           const tag = await account;
-          for (const { id } of await cloud.list(tag)) await cloud.remove(tag, id);
+          for (const { id } of await patiently(cloud.list(tag))) await patiently(cloud.remove(tag, id));
         } catch (cause) {
           // They open nothing any more: the server destroyed the other halves.
           throw new KeysError("personal_failed", { message: "the halves couldn't be taken out of the person's cloud now", cause });

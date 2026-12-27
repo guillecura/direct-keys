@@ -45,8 +45,9 @@ dependencies {
     // Part of the API: HuaweiDrive is a PersonalStore.
     api(project(":"))
     implementation("com.huawei.hms:drive:5.2.0.300")
-    // Not 6.15.0.300: Huawei's repository has that one without its POM, and Gradle can't resolve it.
-    implementation("com.huawei.hms:hwid:6.14.0.300")
+    // Account Kit from before 6.12 (August 2023), which deprecates the access token: it is what Drive's library signs its
+    // calls with, in Huawei's own guide. An app that uses a newer one raises this, and Drive's networking libraries with it.
+    implementation("com.huawei.hms:hwid:6.11.0.300")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     testImplementation("junit:junit:4.13.2")
 }

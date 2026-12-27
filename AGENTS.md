@@ -16,7 +16,8 @@ changes, its table of what has been tried included. `docs/API.md` is the HTTP co
   client, which the Swift (`clients/swift`) and Kotlin (`clients/android`) ones follow function for function.
 - `clients/android`: the client, and a module for each cloud: `blockstore` (Google), `huawei` (HUAWEI Drive).
 - `vectors/v1.json`, made by `scripts/vectors.ts`: what the three have to give, byte for byte, and to decide alike.
-- `test/serve.ts`: the real server on a port, for the Swift and Kotlin tests.
+- `test/serve.ts`: the real server on a port, for the Swift and Kotlin tests. `test/ways-back.test.ts`: every way a key
+  could be lost that somebody found by trying, and histories at random; a new one goes there first, failing.
 - `examples/`: Supabase, Node. `skills/direct-keys/SKILL.md`: the skill users copy into their projects.
 
 ## Rules
@@ -24,8 +25,16 @@ changes, its table of what has been tried included. `docs/API.md` is the HTTP co
 - Only the platforms' cryptography: WebCrypto, CryptoKit, JCA and the Android Keystore. Zero runtime dependencies.
 - Format 1 never changes once a version is published: another format is `dk2`, beside it. The vectors only gain cases.
 - A change in one client goes in the three, with its case in the vectors or its test in each.
-- Never write over a half, nor take one out of a cloud unless the server just said it doesn't have its copy. A read that
-  failed is never "there is none": not the server's, not the cloud's, not the device's.
+- Whoever has a session alone never closes a way back: not by using up a limit, nor by destroying a key they can't prove
+  they hold. A limit is counted for who proves something, apart from who doesn't.
+- A key in hand is handed over before anybody is asked: no network, session or cloud stands between a person and what is on
+  their own phone.
+- Never write over a half, nor take one out of a cloud unless the server says that it destroyed its copy (`ended`), or has
+  just refused it: one it says nothing of may be the good one. A read that failed is never "there is none": not the
+  server's, not the cloud's, not the device's.
+- A root key that was handed to the app leaves the device only by `forget()` and `erase()`. The calls of every client of one
+  store wait for each other, so what one writes is what it read.
+- What the person has to hear of is told before it is written, and isn't done when nobody could be told.
 - What is about to be done is written on the device before it starts, so stopping anywhere is safe: the tests that cut the
   power at each operation have to keep passing.
 - The schema only grows: a change is a new entry at the end of `MIGRATIONS`, never an edit to one that shipped.

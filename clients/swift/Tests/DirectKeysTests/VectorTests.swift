@@ -85,8 +85,10 @@ final class VectorTests: XCTestCase {
 
     func testTheRootKeysProofTheAppsKeysAndTheAccountsName() throws {
         let c = try XCTUnwrap(try file()["root"] as? [String: Any])
-        let proof = Format.rootProof(hex(c["root"]), userId: text(c, "userId"), keyId: text(c, "keyId"))
-        XCTAssertEqual([proof.base64URL, Format.check(proof)], [text(c, "rootProof"), text(c, "rootCheck")])
+        XCTAssertEqual(Format.rootProof(hex(c["root"]), userId: text(c, "userId")).base64URL, text(c, "rootProof"))
+        for at in [c] + (c["others"] as! [[String: Any]]) + (try cases("copies")) + (try cases("codes")) {
+            XCTAssertEqual(Format.keyId(hex(c["root"]), userId: text(at, "userId")), text(at, "keyId"), "a key's id comes from the key")
+        }
         for k in c["appKeys"] as! [[String: String]] {
             let derived = RootKey(id: text(c, "keyId"), root: hex(c["root"])).derive(k["name"]!)
             XCTAssertEqual(derived.withUnsafeBytes { Data($0) }, hex(k["key"]))
@@ -106,7 +108,7 @@ final class VectorTests: XCTestCase {
             switch h["state"] as! String {
             case "no-store": return .noStore
             case "unreadable": return .unreadable
-            default: return .read(matching: h["matching"] as! [String], others: h["others"] as! Int, damaged: h["damaged"] as! Int)
+            default: return .read(matching: h["matching"] as! [String], earlier: h["earlier"] as! Int, others: h["others"] as! Int, recent: h["recent"] as! Int, damaged: h["damaged"] as! Int)
             }
         }
         func step(_ c: Any?) -> Rules.Step {
@@ -122,7 +124,7 @@ final class VectorTests: XCTestCase {
             }
         }
         let steps = try cases("steps")
-        XCTAssertGreaterThan(steps.count, 15)
+        XCTAssertGreaterThan(steps.count, 20)
         for c in steps {
             let here: Rules.Here = ["none": .none, "same": .same, "other": .other][text(c, "here")]!
             let account: Rules.Account = ["unknown": .unknown, "none": .none, "key": .key][text(c, "account")]!
@@ -133,9 +135,9 @@ final class VectorTests: XCTestCase {
             XCTAssertEqual(Rules.copyStep(halves: halves(c["halves"]), copies: copies, now: c["now"] as! Int).rawValue, text(c, "then"), text(c, "name"))
         }
         for c in try cases("strays") {
-            let halves = (c["halves"] as! [[String: Any]]).map { (id: $0["id"] as! String, madeAt: $0["madeAt"] as! Int) }
-            XCTAssertEqual(Rules.strays(halves, known: c["known"] as! [String], now: c["now"] as! Int), c["then"] as! [String], text(c, "name"))
+            XCTAssertEqual(Rules.strays(c["halves"] as! [String], copies: c["copies"] as! [String], ended: c["ended"] as! [String]), c["then"] as! [String], text(c, "name"))
         }
+        for c in try cases("underWay") { XCTAssertEqual(Rules.underWay(c["madeAt"] as! Int, now: c["now"] as! Int), c["then"] as! Bool) }
     }
 
     func testBase64URLIsReadOneWayOnly() {

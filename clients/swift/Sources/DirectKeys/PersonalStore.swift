@@ -12,6 +12,21 @@ public struct PersonalEntry: Hashable, Sendable {
     }
 }
 
+extension PersonalEntry: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    /// Without the half, so an entry in a log shows nobody's.
+    public var description: String { "PersonalEntry(id: \(id))" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: ["id": id]) }
+}
+
+/// What the client itself says of a person's cloud, where the cloud throws nothing (`personalProblem`).
+public enum PersonalStoreProblem: Error, Equatable, Sendable {
+    /// It didn't answer in the time it is waited for.
+    case timeout
+    /// It took the half and doesn't show it yet: it is looked for again at the next start.
+    case pending
+}
+
 /// Where half A lives: a place only the person reaches, their own cloud. `ICloudKeychain` on Apple's devices;
 /// `MemoryPersonalStore` in tests.
 public protocol PersonalStore: Sendable {
@@ -36,6 +51,9 @@ public protocol PersonalStore: Sendable {
 ///
 /// Nothing says whether iCloud Keychain is on: when it is off the half stays on this device, and a new one needs the
 /// recovery code, so offer it to everybody. On a new device the half can take a while to arrive.
+///
+/// It belongs to the app of one developer account. Transferred to another, the app can't read it after its first update,
+/// nor the key this device keeps in the Keychain: have everybody save a recovery code before.
 ///
 /// Deleting a synchronizable item deletes it on every device, so nothing here deletes one but `remove`. On macOS it is
 /// the data protection keychain, which needs a signed app with an application identifier.

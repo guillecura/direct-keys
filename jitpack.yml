@@ -1,4 +1,5 @@
-# JitPack builds the Android client (clients/android) from this repository's tags: com.github.guillecura:direct-keys:<tag>
+# JitPack builds the Android client (clients/android) from this repository's tags: com.github.guillecura.direct-keys:direct-keys:<tag>
+# and, beside it, direct-keys-blockstore and direct-keys-huawei.
 jdk:
   - openjdk17
 install:

@@ -1,12 +1,15 @@
 package io.directkeys
 
 import android.content.Context
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.lang.ref.WeakReference
 import kotlin.coroutines.cancellation.CancellationException
 
 /**
@@ -16,43 +19,52 @@ import kotlin.coroutines.cancellation.CancellationException
  * session that signed in minutes ago, to a device that proves it holds the first.
  *
  * ```kotlin
- * // One per account, made once somebody has signed in.
+ * // Made once somebody has signed in.
  * val keys = DirectKeys(context, "https://api.example.com/keys", user.id, BlockStore(context)) {
  *     mapOf("Authorization" to "Bearer ${session.accessToken()}")
  * }
  *
- * when (val r = keys.open()) {                                // at each start, and after each sign-in
+ * fun show(answer: Opened) = when (answer) {
  *     is Opened.Open -> {
- *         val documents = SecretKeySpec(r.key.derive("documents"), "AES")
- *         if (r.code == false) offerRecoveryCode()
+ *         vault.key = SecretKeySpec(answer.key.derive("documents"), "AES")
+ *         if (answer.code == false) offerRecoveryCode() else Unit
  *     }
- *     is Opened.Locked -> if (r.code) askForRecoveryCode() else explainAndOfferToStartOver()   // then keys.restore(code)
+ *     is Opened.Locked -> if (answer.code) askForRecoveryCode() else explain(answer)   // then keys.restore(code)
  *     is Opened.SignIn -> signInAgain()                       // then open() again
  *     is Opened.Later -> tryLater()
- *     Opened.Empty -> Unit
+ *     is Opened.Empty -> Unit
  * }
+ *
+ * val first = keys.open(create = !account.hasDocuments)       // at each start, and after each sign-in
+ * show(first)
+ * first.check?.let { show(it.await()) }                       // it was on this phone: what the server and the cloud say
  * ```
  *
  * The recovery code is shown once: `val draft = keys.newCode()`, show `draft.code`, and `keys.save(draft)` when the
  * person says they wrote it down.
  *
- * Everything runs off the main thread, one call at a time. A call that is cancelled halfway is finished by the next one.
+ * Everything runs off the main thread, one call at a time for each account, however many of these the app makes in one
+ * process. A call that is cancelled halfway is finished by the next one. Only a key that is on the phone already doesn't
+ * wait for anything: `open()` hands it over at once, and asks the server and the cloud meanwhile.
  */
 class DirectKeys internal constructor(
     /**
-     * The person's id: the same text the server's `authorize` gives, letter for letter. A UUID goes in lower case, on
-     * every platform.
+     * The person's id: the same text the server's `authorize` gives, letter for letter, and for ever: with another one,
+     * neither the cloud nor the recovery code opens anything. A UUID goes in lower case, on every platform.
      */
     val userId: String,
     private val server: Transport,
     private val device: DeviceStore,
     private val cloud: PersonalStore?,
     private val account: String,
+    /** How long a cloud that doesn't answer is waited for. */
+    private val patienceMs: Long = 20_000,
 ) {
     /**
      * [personal]: the person's own cloud, null where there is none. [device]: where this phone keeps the key, one store
      * for this account (the Android Keystore unless told otherwise). [namespace] tells apart two servers with the same
-     * people and the same cloud: give a test build that talks to another one its own (`staging`). [headers]: whatever the server's `authorize` reads, asked for at each request.
+     * people and the same cloud: give a test build that talks to another one its own (`staging`). [headers]: whatever the
+     * server's `authorize` reads, asked for at each request.
      */
     constructor(
         context: Context,
@@ -74,20 +86,32 @@ class DirectKeys internal constructor(
         require(userId.isNotEmpty()) { "a user id is 1 to 256 bytes of text" }
     }
 
+    /** A key with its id. */
+    private class Brought(val id: String, val root: ByteArray)
+
     // MARK: What the app calls
 
     /**
-     * The account's key on this phone: the one it holds, or brought back with both halves, or the account's first. It
-     * never makes a key for an account that has one, and never ends a way back.
+     * The account's key on this phone: the one it holds, at once; or brought back with both halves; or the account's first.
+     * It never makes a key for an account that has one, nor for one whose cloud has a half of one.
      *
-     * [create] false when the app knows the account has sealed data already: a server that lost its table looks like a
-     * person's first day. [adopt]: a 32-byte key the app already has on this phone, to be the account's root key. Only a
-     * random one: what the server keeps to recognize it would let it guess a key that came from a password.
+     * [create]: whether a first key may be made. False when the app knows that the account has sealed data already: a server
+     * that lost its table looks like a person's first day. [adopt]: a 32-byte key the app already has on this phone, to be
+     * the account's root key; when the account has another, it comes back in `older`. Only a random one: what the server and
+     * the cloud keep to recognize it would let them guess a key that came from a password.
      */
-    suspend fun open(create: Boolean = true, adopt: ByteArray? = null): Opened {
+    suspend fun open(create: Boolean, adopt: ByteArray? = null): Opened {
         require(adopt == null || adopt.size == Format.KEY_BYTES) { "a root key is 32 bytes" }
-        val work: Work = { local, status -> decide(local, status, create, adopt) }
-        return opening(inHand = true, work = work, again = work)
+        val brought = adopt?.let { Brought(Format.keyId(it, userId), it.copyOf()) }
+        val local = withContext(Dispatchers.IO) { load() }
+        val mine = local.held ?: return asked(create, brought)
+        // The key is here, and nobody has to say so first: not a network that swallows the request, nor a cloud that hangs.
+        val check = onItsOwn.async { asked(create, brought) }
+        val with = if (brought == null) local else local.with(brought.id, brought.root)
+        return Opened.Open(
+            mine, Opened.How.HERE, checked = false, problem = null, personal = if (cloud == null) Opened.Personal.NONE else Opened.Personal.UNKNOWN, personalProblem = null,
+            code = local.seen?.let { it.code != null }, older = olderOf(with, null, null), check = check,
+        )
     }
 
     /**
@@ -113,9 +137,10 @@ class DirectKeys internal constructor(
                 .put("id", at.id)
                 .put("proof", Format.codeProof(draft.symbols, userId, key.keyId, at.id).base64Url())
                 .put("sealed", Format.sealWithCode(root, draft.symbols, at))
-            val body = JSONObject().put("keyId", key.keyId).put("proof", proof(root, key.keyId)).put("version", at.version).put("code", code)
+            val body = JSONObject().put("proof", proof(root)).put("version", at.version).put("code", code)
             try {
-                post("/code", body) { answer -> checked(statusOf(answer.getJSONObject("status"))) }
+                val status = post("/code", body) { answer -> checked(statusOf(answer.getJSONObject("status"))) }
+                save(load().copy(seen = Seen.of(status)))
                 break
             } catch (e: DirectKeysException) {
                 if (e.reason != "conflict" || attempt == TRIES) throw e
@@ -127,78 +152,130 @@ class DirectKeys internal constructor(
     /**
      * New halves for the same root key: nothing sealed with it changes. The copies this cloud opened wait 30 days and go,
      * since the new half may take a while to reach the cloud. [everywhere]: every other copy too, in any cloud. [now]:
-     * they go at once, for a half that is in somebody else's hands.
+     * they go at once, for a half that is in somebody else's hands; with both, so does what the server keeps of the older
+     * keys this phone has. The new half may not have left this phone yet, so without a recovery code [now] is refused
+     * (`no_code`), unless [withoutCode] says that it is known.
      */
-    suspend fun rotate(everywhere: Boolean = false, now: Boolean = false): Unit = alone<Unit> {
+    suspend fun rotate(everywhere: Boolean = false, now: Boolean = false, withoutCode: Boolean = false): Unit = alone<Unit> {
         val (local, status) = withRoot()
+        if (now && !withoutCode && !local.hasCode(status)) {
+            throw DirectKeysException("no_code", message = "the old half goes now and the new one may not have reached the cloud: save a recovery code first, or say withoutCode")
+        }
         val found = halves(status)
         val matching = (found.seen as? Rules.Halves.Read)?.matching ?: throw DirectKeysException("personal_failed", message = "the person's cloud can't be read now")
-        val after = addCopy(local, status, if (everywhere) Ending.ALL else Ending(matching), now)
-        val left = after.status.keys.flatMap { key -> key.copies.map { it.id } }
-        // The halves whose other half was destroyed just now: they open nothing.
-        for (half in found.fitting) {
-            if (half.id !in left) takeOut(half.id)
+        // A key given up goes before its time only for who has it, so for the ones here.
+        val older = if (everywhere && now) status.givenUp.mapNotNull { local.root(it.keyId) } else emptyList()
+        val after = try {
+            addCopy(local, status, Ending(if (everywhere) null else matching, now, older.map(::proof)))
+        } catch (e: CloudFailed) {
+            throw DirectKeysException("personal_failed", message = "the half couldn't be put in the person's cloud", cause = e.why)
         }
+        save(after.local.copy(seen = Seen.of(after.status)))
+        clear(found, after.status)
     }
 
     /**
-     * Another key for the account, when this one can't be opened any more. What it sealed stays sealed: ask first. The
-     * server keeps the key given up for 30 days. With a [key] this phone still has (`older`), that one is the account's
-     * again; with the app's own (`RootKey(bytes)`), that one is.
+     * A new key for the account, when its own can't be opened any more. What that one sealed stays sealed: ask first. The
+     * server keeps it for 30 days, and until then it can be brought back.
      */
-    suspend fun startOver(key: RootKey? = null): Opened {
-        val root = key?.root ?: Format.random(Format.KEY_BYTES)
+    suspend fun startOver(): Opened {
+        val root = Format.random(Format.KEY_BYTES)
         // If another phone changes the key meanwhile, what it left is opened like any other: never given up in its turn.
-        val asIs: Work = { local, status -> decide(local, status, create = false, adopt = null) }
-        return opening(inHand = false, work = { local, status -> startOver(key, root, local, status, asIs) }, again = asIs)
+        return opening(inHand = false, again = asIs, work = { local, status ->
+            val made = makeKey(local, status, root, brought = false, replaces = status.key?.keyId)
+            ready(save(made.local.copy(seen = Seen.of(made.status))), made.status, Opened.How.CREATED)
+        })
     }
 
-    /** The keys given up whose half has turned up in this cloud, opened: they come in `older` from then on. */
-    suspend fun openOlder(): List<RootKey> = alone {
-        var (local, status) = settle(Known(load(), look()))
-        val wanted = halves(status).fitting.filter { half -> half.keyId != status.key?.keyId && local.keys.none { it.id == half.keyId } }
-        if (wanted.isNotEmpty()) {
-            for ((id, root) in release(status, wanted)) local = local.with(id, root)
-            save(local)
+    /**
+     * Makes this key the account's again, in place of the one it has, which is given up in its turn: one of `older`, or the
+     * app's own (`RootKey(bytes)`).
+     */
+    suspend fun takeBack(key: RootKey): Opened {
+        val root = key.root
+        val id = Format.keyId(root, userId)
+        return opening(inHand = false, again = asIs, work = { local, status ->
+            val was = if (local.root(id) == null) Opened.How.ADOPTED else Opened.How.HERE
+            val current = status.key
+            if (current?.keyId == id) {
+                asIs(save(local.using(id, root)), status)
+            } else if (current != null && status.givenUp.any { it.keyId == id }) {
+                // It comes back as it was, with its copies and its code.
+                val body = JSONObject().put("proof", proof(root)).put("copy", JSONObject.NULL).put("replaces", current.keyId)
+                val after = post("/key", body) { checked(statusOf(it.getJSONObject("status"))) }
+                ready(save(local.using(id, root).copy(seen = Seen.of(after))), after, was)
+            } else {
+                val made = makeKey(local, status, root, brought = true, replaces = current?.keyId)
+                ready(save(made.local.copy(seen = Seen.of(made.status))), made.status, was)
+            }
+        })
+    }
+
+    /** Opens the keys given up whose half is in this cloud, and answers as [open] does, with them in `older`. */
+    suspend fun openOlder(): Opened {
+        val work: Work = { before, status ->
+            var local = before
+            val wanted = halves(status).fitting.filter { half -> half.keyId != status.key?.keyId && local.root(half.keyId) == null }
+            if (wanted.isNotEmpty()) {
+                for (key in release(wanted)) local = local.with(key.id, key.root)
+                save(local)
+            }
+            asIs(local, status)
         }
-        local.older
+        return opening(inHand = true, work = work, again = work)
     }
 
     /** What the server has: the copies and where their halves are, the recovery code's date. */
     suspend fun status(): Status = alone { look() }
 
-    /** Takes the key off this phone (a sign-out). False, and nothing done, unless there is another way back to it or [evenIfLast]. */
-    suspend fun forget(evenIfLast: Boolean = false): Boolean = alone {
-        val may = evenIfLast || hasWayBack()
-        if (may) save(Local())
-        may
+    /**
+     * Takes the key off this phone (a sign-out), unless it would be the last to have one: only the account's key, with a
+     * copy in use whose half is in this cloud or with its recovery code, can be had again. **Look at the answer**: it may
+     * have done nothing. [evenIfLast] does it all the same.
+     */
+    suspend fun forget(evenIfLast: Boolean = false): Forgotten = alone {
+        val last = if (evenIfLast) null else lost()
+        if (last == null) save(Local())
+        if (last == null) Forgotten.Done else Forgotten.Kept(last)
     }
 
-    private suspend fun hasWayBack(): Boolean {
-        val local = load()
-        if (local.keys.isEmpty() && local.making == null) return true
-        if (local.making != null) return false
-        val status = try {
-            look()
+    /** The keys only this phone has, by their ids: null when none is; and empty when it couldn't be asked. */
+    private suspend fun lost(): List<String>? {
+        val before = load()
+        if (before.keys.isEmpty() && before.making == null) return null
+        val (local, status) = try {
+            settle(Known(before, look()))
         } catch (e: DirectKeysException) {
-            return false
+            return emptyList()
         }
-        val fitting = halves(status).fitting
-        return local.keys.all { key -> fitting.any { it.keyId == key.id } || status.keys.any { it.keyId == key.id && it.code != null } }
+        val found = halves(status)
+        // A way back that ends is no way back: neither a copy that waits to go, nor a key that was given up.
+        val key = status.key
+        val again = key != null && (local.hasCode(status) || key.copies.any { copy -> copy.endsAt == null && found.fitting.any { it.id == copy.id } })
+        val lost = local.keys.filter { !it.unused && !(again && it.id == key?.keyId) }.map { it.id }
+        return if (lost.isEmpty()) null else if (found.seen == Rules.Halves.Unreadable && lost == listOf(key?.keyId)) emptyList() else lost
     }
 
     /**
      * After the account was deleted on the server: takes the key off this phone, and every half under this account's name
-     * out of this cloud (another server's too, if it has the same people and wasn't given a namespace of its own).
+     * out of this cloud (another server's too, if it has the same people and wasn't given a namespace of its own). Throws
+     * `not_deleted`, with nothing done, while the server still has a key of the account's. A session that ended is what a
+     * deletion leaves, so with one it goes ahead without asking: at a sign-out it is [forget], never this.
      */
     suspend fun erase(): Unit = alone<Unit> {
+        val status = try {
+            look()
+        } catch (e: DirectKeysException) {
+            // The account is gone, or its session is: what a deletion leaves. Anything else isn't an answer, and waits.
+            if (e.reason != "gone" && e.reason != "unauthorized") throw e
+            null
+        }
+        if (status?.key != null) throw DirectKeysException("not_deleted", message = "the server still has the account's key: delete the account first")
         save(Local())
-        val from = cloud ?: return@alone
+        if (cloud == null) return@alone
         try {
-            for (entry in from.list(account)) from.remove(account, entry.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
+            for (entry in patiently { it.list(account) }) patiently { it.remove(account, entry.id) }
+        } catch (e: PersonalStoreException) {
             // They open nothing any more: the server destroyed the other halves.
             throw DirectKeysException("personal_failed", message = "the halves couldn't be taken out of the person's cloud now", cause = e)
         }
@@ -206,7 +283,7 @@ class DirectKeys internal constructor(
 
     // MARK: One thing at a time
 
-    private val lock = Mutex()
+    private val lock = lockOf(device)
 
     /** Off the main thread: the Keystore and the network both take their time. */
     private suspend fun <T> alone(work: suspend () -> T): T = lock.withLock { withContext(Dispatchers.IO) { work() } }
@@ -249,8 +326,15 @@ class DirectKeys internal constructor(
     }
 
     private fun place(keyId: String, id: String, version: Long) = Format.Place(userId, keyId, id, version)
-    private fun proof(root: ByteArray, keyId: String): String = Format.rootProof(root, userId, keyId).base64Url()
-    private fun isRoot(root: ByteArray, key: Status.Key): Boolean = Format.check(Format.rootProof(root, userId, key.keyId)) == key.check
+    private fun proof(root: ByteArray): String = Format.rootProof(root, userId).base64Url()
+    private fun proof(half: Format.Half): String = Format.halfProof(half.personal, userId, half.keyId, half.id).base64Url()
+
+    /**
+     * What the server says, remembered when there is news. One that went back isn't, until this phone changes something there
+     * on purpose.
+     */
+    private fun told(local: Local, status: Status): Local =
+        if (local.behind(status) || local.seen?.change == status.change || local.keys.isEmpty()) local else save(local.copy(seen = Seen.of(status)))
 
     // MARK: The person's cloud
 
@@ -261,21 +345,34 @@ class DirectKeys internal constructor(
         val halves: List<Format.Half> = emptyList(),
         /** Those that are of a copy the server has, of the account's key or of one given up, proven by the copy's check. */
         val fitting: List<Format.Half> = emptyList(),
+        /** Why it couldn't be read. */
+        val problem: PersonalStoreException? = null,
     )
 
-    /** What the cloud gives, or null when it can't now. */
-    private suspend fun entries(): List<PersonalEntry>? = try {
-        cloud?.list(account)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        null
+    /** What a cloud answers, or why it doesn't: a [PersonalStoreException] whatever it threw. Nothing else waits with one that hangs. */
+    private suspend fun <T> patiently(work: suspend (PersonalStore) -> T): T {
+        val from = cloud ?: throw PersonalStoreException(PersonalStoreException.Reason.UNAVAILABLE, "there is no cloud")
+        return try {
+            inTime(patienceMs) { work(from) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: PersonalStoreException) {
+            throw e
+        } catch (e: Late) {
+            throw PersonalStoreException(PersonalStoreException.Reason.TIMEOUT, "the person's cloud didn't answer")
+        } catch (e: Exception) {
+            throw PersonalStoreException(PersonalStoreException.Reason.FAILED, e.message ?: "the person's cloud failed", e)
+        }
     }
 
     /** The halves there, and how they stand against the copies the server has. Nothing is released to find out. */
     private suspend fun halves(status: Status): Found {
         if (cloud == null) return Found(Rules.Halves.NoStore)
-        val entries = entries() ?: return Found(Rules.Halves.Unreadable)
+        val entries = try {
+            patiently { it.list(account) }
+        } catch (e: PersonalStoreException) {
+            return Found(Rules.Halves.Unreadable, problem = e)
+        }
         val halves = entries.mapNotNull { Format.Half.of(it.text) }
         val fitting = halves.filter { half ->
             val copy = status.keys.firstOrNull { it.keyId == half.keyId }?.copies?.firstOrNull { it.id == half.id && it.version == half.version }
@@ -283,37 +380,52 @@ class DirectKeys internal constructor(
             copy != null && Format.check(Format.halfProof(half.personal, userId, half.keyId, half.id)) == copy.check
         }
         val matching = fitting.filter { it.keyId == status.key?.keyId }.map { it.id }
-        return Found(Rules.Halves.Read(matching, others = halves.size - matching.size, damaged = entries.size - halves.size), halves, fitting)
+        val recent = halves.count { it !in fitting && Rules.underWay(it.madeAt, status.now) }
+        val seen = Rules.Halves.Read(matching, earlier = fitting.size - matching.size, others = halves.size - fitting.size, recent = recent, damaged = entries.size - halves.size)
+        return Found(seen, halves, fitting)
     }
 
-    private enum class Placed { THERE, UNSEEN, REFUSED }
-
-    /** A half put in the cloud and read back from it: `THERE` to the letter, `UNSEEN` when it was taken but doesn't show yet, `REFUSED`. */
-    private suspend fun put(copy: MadeCopy): Placed {
-        if (cloud == null) return Placed.REFUSED
-        val entry = PersonalEntry(copy.id, copy.entry)
-        try {
-            cloud.add(account, entry)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            return Placed.REFUSED
-        }
-        return if (entries()?.contains(entry) == true) Placed.THERE else Placed.UNSEEN
-    }
+    /** The half couldn't be put in the person's cloud, and why. */
+    private class CloudFailed(val why: PersonalStoreException) : Exception(why)
 
     /**
-     * Takes a half back out of the cloud. Only one whose copy the server just said it doesn't have: one it refused, or
-     * destroyed. When it isn't sure, the half stays: it opens nothing alone, and `strays` clears it in a week.
+     * A half put in the cloud and read back from it, to the letter. Throws when it isn't there: for `PENDING` or `TIMEOUT` when
+     * it may have been taken and doesn't show yet.
+     */
+    private suspend fun put(copy: MadeCopy) {
+        val entry = PersonalEntry(copy.id, copy.entry)
+        val shown = try {
+            patiently { it.add(account, entry) }
+            try {
+                patiently { it.list(account) }.contains(entry)
+            } catch (e: PersonalStoreException) {
+                false
+            }
+        } catch (e: PersonalStoreException) {
+            throw CloudFailed(e)
+        }
+        if (!shown) throw CloudFailed(pending())
+    }
+
+    private fun pending() = PersonalStoreException(PersonalStoreException.Reason.PENDING, "the person's cloud took the half and doesn't show it yet")
+    private val CloudFailed.mayBeThere: Boolean get() = why.reason == PersonalStoreException.Reason.PENDING || why.reason == PersonalStoreException.Reason.TIMEOUT
+
+    /**
+     * Takes a half out of the cloud: only one whose copy the server has just refused, or says that it destroyed. Any other
+     * stays, since alone it opens nothing.
      */
     private suspend fun takeOut(id: String) {
         try {
-            cloud?.remove(account, id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
+            if (cloud != null) patiently { it.remove(account, id) }
+        } catch (e: PersonalStoreException) {
             // It stays, then.
         }
+    }
+
+    /** Takes out what is left in the cloud of the copies that were destroyed. */
+    private suspend fun clear(found: Found, status: Status) {
+        val copies = status.keys.flatMap { key -> key.copies.map { it.id } }
+        for (id in Rules.strays(found.halves.map { it.id }, copies, status.ended)) takeOut(id)
     }
 
     private fun newCopy(root: ByteArray, keyId: String, version: Long, madeAt: Long, cloud: PersonalStore): MadeCopy {
@@ -352,16 +464,19 @@ class DirectKeys internal constructor(
     private suspend fun commitKey(before: Local, making: Making.Key): Known {
         var local = before
         var made = making.made
-        if (made != null && put(made) != Placed.THERE) {
-            // Nowhere to put it now: the key goes without a copy, and one is added at the next start.
-            made = null
-            local = save(local.copy(making = making.copy(made = null)))
+        if (made != null) {
+            try {
+                put(made)
+            } catch (e: CloudFailed) {
+                // Nowhere to put it now: the key goes without a copy, and one is added right after, or at the next start.
+                made = null
+                local = save(local.copy(making = making.copy(made = null)))
+            }
         }
         val sent = made
         val root = fromBase64Url(making.root, Format.KEY_BYTES)!!
         val body = JSONObject()
-            .put("keyId", making.keyId)
-            .put("proof", proof(root, making.keyId))
+            .put("proof", proof(root))
             .put("copy", sent?.wire() ?: JSONObject.NULL)
             .put("replaces", making.replaces ?: JSONObject.NULL)
         val status = try {
@@ -373,40 +488,36 @@ class DirectKeys internal constructor(
             // Refused: this one is over. A conflict isn't said to be until the server is looked at again.
             if (e.reason in REFUSED && e.reason != "conflict") {
                 if (sent != null) takeOut(sent.id)
-                save(dropped(local, making, root))
+                save((if (making.brought) local.with(making.keyId, root) else local).copy(making = null))
             }
             throw e
         }
-        return Known(save(local.with(making.keyId, root).copy(current = making.keyId, making = null)), status)
+        return Known(save(local.using(making.keyId, root).copy(making = null)), status)
     }
 
-    /** Without the key that was being made: nobody was given one made here, and one the app brought is kept beside. */
-    private fun dropped(local: Local, making: Making.Key, root: ByteArray): Local {
-        val left = if (making.brought) local.beside(making.keyId, root) else local
-        return left.copy(making = null)
-    }
-
-    private suspend fun makeKey(local: Local, status: Status, id: String, root: ByteArray, brought: Boolean, replaces: String?): Known {
+    private suspend fun makeKey(local: Local, status: Status, root: ByteArray, brought: Boolean, replaces: String?): Known {
+        val id = Format.keyId(root, userId)
         val making = Making.Key(id, root.base64Url(), brought, replaces, cloud?.let { newCopy(root, id, 1, status.now, it) })
         return commitKey(save(local.copy(making = making)), making)
     }
 
     /** The copy being made, taken to the server. Sent twice, it is answered the same: what the server kept, to be proven. */
-    private suspend fun commitCopy(local: Local, m: Making.Copy): Known {
+    private suspend fun commitCopy(local: Local, m: Making.Copy, ending: Ending): Known {
         val root = local.root(m.keyId) ?: throw DirectKeysException("no_key")
-        val placed = put(m.made)
-        if (placed != Placed.THERE) {
+        try {
+            put(m.made)
+        } catch (e: CloudFailed) {
             // One that was taken but doesn't show yet is waited for: the next start goes on with this same copy.
-            if (placed == Placed.REFUSED) save(local.copy(making = null))
-            throw DirectKeysException("personal_failed", message = "the half couldn't be put in the person's cloud")
+            if (!e.mayBeThere) save(local.copy(making = null))
+            throw e
         }
         val body = JSONObject()
-            .put("keyId", m.keyId)
-            .put("proof", proof(root, m.keyId))
+            .put("proof", proof(root))
             .put("version", m.made.version)
             .put("copy", m.made.wire())
-            .put("end", m.end.json())
-            .put("when", if (m.now) "now" else "later")
+            .put("end", if (ending.ids == null) "all" else JSONArray(ending.ids))
+            .put("when", if (ending.now) "now" else "later")
+            .put("drop", JSONArray(ending.drop))
         val status = try {
             post("/copies", body) { answer ->
                 prove(answer, m.made, m.keyId, root)
@@ -422,8 +533,8 @@ class DirectKeys internal constructor(
         return Known(save(local.copy(making = null)), status)
     }
 
-    /** A copy with new halves, beside the others; those in [end] go. Tried again over what another phone changed meanwhile. */
-    private suspend fun addCopy(before: Local, now: Status, end: Ending, atOnce: Boolean): Known {
+    /** A copy with new halves, beside the others; those in [ending] go. Tried again over what another phone changed meanwhile. */
+    private suspend fun addCopy(before: Local, now: Status, ending: Ending = Ending.NOTHING): Known {
         val keyId = now.key?.keyId ?: throw DirectKeysException("no_key")
         val root = before.root(keyId) ?: throw DirectKeysException("no_key")
         val to = cloud ?: throw DirectKeysException("personal_failed", message = "there is no cloud to put a half in")
@@ -433,10 +544,10 @@ class DirectKeys internal constructor(
         while (true) {
             val key = status.key
             if (key == null || key.keyId != keyId) throw DirectKeysException("conflict", 409)
-            val making = Making.Copy(keyId, newCopy(root, keyId, key.version + 1, status.now, to), end, atOnce)
+            val making = Making.Copy(keyId, newCopy(root, keyId, key.version + 1, status.now, to))
             local = save(local.copy(making = making))
             try {
-                return commitCopy(local, making)
+                return commitCopy(local, making, ending)
             } catch (e: DirectKeysException) {
                 if (e.reason != "conflict" || attempt == TRIES) throw e
                 attempt += 1
@@ -448,7 +559,9 @@ class DirectKeys internal constructor(
 
     /**
      * Finishes what a start before this one left halfway, or drops it when the account went another way. A copy that
-     * can't be finished now stays under way for the next start: a key in hand never waits for it.
+     * can't be finished now stays under way for the next start: a key in hand never waits for it. What the app was told had
+     * failed isn't done now: a rotation is finished by adding its copy, and ends no other. The half of what is dropped stays
+     * in the cloud unless it is sure that its copy will never be there: alone it opens nothing.
      */
     private suspend fun settle(before: Known): Known {
         var known = before
@@ -460,6 +573,8 @@ class DirectKeys internal constructor(
                     is Making.Copy -> settleCopy(local, status, m)
                     is Making.Key -> settleKey(local, status, m)
                 }
+            } catch (e: CloudFailed) {
+                return Known(load(), status)
             } catch (e: DirectKeysException) {
                 if (e.reason != "conflict") {
                     if (m is Making.Key || e.reason in STOPS || e.reason == "storage_failed") throw e
@@ -478,131 +593,182 @@ class DirectKeys internal constructor(
         val key = status.key
         // Sent again even when it is there: only the answer says what was kept, and nobody has seen it.
         val goesOn = key != null && key.keyId == m.keyId && (key.copies.any { it.id == m.made.id } || key.version == m.made.version - 1)
-        if (goesOn) return commitCopy(local, m)
-        takeOut(m.made.id)
-        return Known(save(local.copy(making = null)), status)
+        return if (goesOn) commitCopy(local, m, Ending.NOTHING) else Known(save(local.copy(making = null)), status)
     }
 
     private suspend fun settleKey(local: Local, status: Status, m: Making.Key): Known {
         val root = fromBase64Url(m.root, Format.KEY_BYTES)!!
-        val there = status.keys.firstOrNull { isRoot(root, it) }
-        if (there != null) {
+        if (status.keys.any { it.keyId == m.keyId }) {
             // It got there, and only the answer was lost: from here on the key is this phone's, and its copy is proven like
-            // any other. Or another phone brought the same key first, under an id of its own.
-            val own = there.keyId == status.key?.keyId
-            val made = if (own && there.keyId == m.keyId) m.made else null
-            val next = local.with(there.keyId, root).copy(
-                current = if (own) there.keyId else null,
-                making = if (made == null) null else Making.Copy(m.keyId, made, Ending.NONE, now = false),
-            )
-            return Known(save(next), status)
+            // any other. Or another phone brought the same key first, and the copy isn't there: one is added later.
+            val own = status.key?.keyId == m.keyId
+            val making = if (own && m.made != null) Making.Copy(m.keyId, m.made) else null
+            return Known(save(local.with(m.keyId, root).copy(current = if (own) m.keyId else null, making = making)), status)
         }
         if (m.replaces == null && status.key == null) return commitKey(local, m)
-        // Another phone's key got there first; or this was a start over that never reached the server, which is asked for
-        // again or not at all.
-        if (m.made != null) takeOut(m.made.id)
-        return Known(save(dropped(local, m, root)), status)
+        // Another phone's first key got there before this one, which can't any more. Or this was a start over that hasn't
+        // reached the server: it is asked for again or not at all, but it may still be on its way. Its key is kept, and never
+        // handed out as one.
+        if (m.made != null && m.replaces == null) takeOut(m.made.id)
+        return Known(save(local.with(m.keyId, root, unused = !m.brought).copy(making = null)), status)
+    }
+
+    // MARK: What is said to the app
+
+    /** The account's other keys: those the server can still bring back, the last one given up first, and those only this phone has. */
+    private fun olderOf(local: Local, status: Status?, found: Found?): List<OlderKey> {
+        val there = status?.givenUp.orEmpty().filter { it.keyId != local.current }
+        val here = local.keys.filter { key -> key.id != local.current && !key.unused && there.none { it.keyId == key.id } }.reversed()
+        return there.map { key ->
+            OlderKey(key.keyId, local.key(key.keyId), until = key.endsAt, half = found?.fitting?.any { it.keyId == key.keyId } == true, code = key.code != null)
+        } + here.map { OlderKey(it.id, local.key(it.id), until = null, half = false, code = false) }
+    }
+
+    private fun locked(before: Local, status: Status, found: Found, why: LockedReason): Opened {
+        val local = told(before, status)
+        return Opened.Locked(why, if (local.behind(status)) BEHIND else null, found.problem, code = status.keys.any { it.code != null }, older = olderOf(local, status, found))
+    }
+
+    /** Says that the halves of the copies in use are here and good, once a day: or they would look like copies nobody uses. */
+    private suspend fun sayUsed(status: Status, found: Found) {
+        val key = status.key ?: return
+        for (copy in key.copies) {
+            if (copy.endsAt != null || status.now - maxOf(copy.createdAt, copy.releasedAt ?: 0, copy.usedAt ?: 0) < DAY_MS) continue
+            val half = found.fitting.firstOrNull { it.id == copy.id && it.keyId == key.keyId } ?: continue
+            try {
+                post("/used", JSONObject().put("id", copy.id).put("proof", proof(half))) { }
+            } catch (e: DirectKeysException) {
+                // It says so tomorrow, then.
+            }
+        }
+    }
+
+    /** The key is here. Its copies are looked after too, but nothing that goes wrong with them may stand in its way. */
+    private suspend fun ready(before: Local, now: Status?, how: Opened.How, seen: Found? = null, problem: String? = null): Opened {
+        var local = before
+        var status = now
+        var found = seen
+        var personal = if (cloud == null) Opened.Personal.NONE else if (now == null) Opened.Personal.UNKNOWN else Opened.Personal.FAILED
+        var why: PersonalStoreException? = null
+        if (now?.key != null && cloud != null) {
+            try {
+                val there = seen ?: halves(now)
+                found = there
+                why = there.problem
+                // One under way is finished before another is made, or a cloud that is slow to show them would fill up.
+                val next = if (local.making != null) Rules.CopyStep.LEAVE else Rules.copyStep(there.seen, now.key.copies.map { it.id to it.endsAt }, now.now)
+                when (next) {
+                    Rules.CopyStep.LEAVE -> why = why ?: pending()
+                    Rules.CopyStep.ADD -> addCopy(local, now).let { local = it.local; status = it.status }
+                    Rules.CopyStep.KEEP -> sayUsed(now, there)
+                }
+                if (next != Rules.CopyStep.LEAVE) {
+                    personal = if (next == Rules.CopyStep.ADD) Opened.Personal.ADDED else Opened.Personal.KEPT
+                    // A copy works, so what is left of those that were destroyed can go.
+                    clear(there, status ?: now)
+                }
+            } catch (e: CloudFailed) {
+                why = e.why
+                local = load()
+            } catch (e: DirectKeysException) {
+                if (e.reason == "storage_failed") throw e
+                why = PersonalStoreException(PersonalStoreException.Reason.SERVER, "the server took no copy: ${e.reason}", e)
+                local = load()
+            }
+        }
+        val known = status
+        if (known != null) local = told(local, known)
+        val held = local.held ?: throw DirectKeysException("no_key")
+        return Opened.Open(
+            held, how, checked = now != null, problem = problem ?: if (known != null && local.behind(known)) BEHIND else null, personal = personal, personalProblem = why,
+            code = if (known != null) local.hasCode(known) else local.seen?.let { it.code != null }, older = olderOf(local, known, found),
+        )
     }
 
     // MARK: Opening
 
     /** The keys behind those halves: each half's copy asked for with the proof of holding it, and opened with both. */
-    private suspend fun release(status: Status, halves: List<Format.Half>): Map<String, ByteArray> {
+    private suspend fun release(halves: List<Format.Half>): List<Brought> {
         val asked = halves.take(MAX_ASKED)
-        val copies = JSONArray(asked.map { JSONObject().put("id", it.id).put("proof", Format.halfProof(it.personal, userId, it.keyId, it.id).base64Url()) })
-        val given = post("/release", JSONObject().put("copies", copies).put("codes", JSONArray())) { it.getJSONArray("copies").objects() }
-        val out = LinkedHashMap<String, ByteArray>()
-        for (half in asked) {
-            // Every field but half B and the seal is the half's own, from the person's cloud: the server can't say which copy this is.
-            val copy = given.firstOrNull { it.stringOrNull("id") == half.id } ?: continue
-            val sealed = copy.stringOrNull("sealed") ?: continue
-            val other = copy.stringOrNull("half")?.let { fromBase64Url(it, Format.KEY_BYTES) } ?: continue
-            val root = Format.openWithHalves(sealed, half.personal, other, place(half.keyId, half.id, half.version)) ?: continue
-            val key = status.keys.firstOrNull { it.keyId == half.keyId } ?: continue
-            if (isRoot(root, key)) out.putIfAbsent(half.keyId, root)
-        }
-        return out
-    }
-
-    /** The key is here. Its copies are looked after too, but nothing that goes wrong with them may stand in its way. */
-    private suspend fun ready(before: Local, now: Status?, how: Opened.How, seen: Found? = null): Opened {
-        var local = before
-        var status = now
-        var personal = if (cloud == null) Opened.Personal.NONE else Opened.Personal.FAILED
-        val key = now?.key
-        if (now != null && key != null && cloud != null) {
-            try {
-                val found = seen ?: halves(now)
-                // One under way is finished before another is made, or a cloud that is slow to show them would fill up.
-                val next = if (local.making != null) Rules.CopyStep.LEAVE else Rules.copyStep(found.seen, key.copies.map { it.id to it.endsAt }, now.now)
-                var latest: Status = now
-                if (next == Rules.CopyStep.ADD) {
-                    val added = addCopy(local, now, Ending.NONE, atOnce = false)
-                    local = added.local
-                    latest = added.status
-                    status = latest
-                }
-                if (next != Rules.CopyStep.LEAVE) {
-                    personal = if (next == Rules.CopyStep.ADD) Opened.Personal.ADDED else Opened.Personal.KEPT
-                    // A copy works, so the halves that open nothing any more can go: those of this account's keys. One of a
-                    // key this server never had may be another server's, that has the same people: it isn't this one's to judge.
-                    val ids = latest.keys.map { it.keyId }
-                    val mine = found.halves.filter { it.keyId in ids }.map { it.id to it.madeAt }
-                    val known = latest.keys.flatMap { k -> k.copies.map { it.id } }
-                    for (id in Rules.strays(mine, known, latest.now)) takeOut(id)
-                }
-            } catch (e: DirectKeysException) {
-                if (e.reason == "storage_failed") throw e
-                local = load()
+        val copies = JSONArray(asked.map { JSONObject().put("id", it.id).put("proof", proof(it)) })
+        return post("/release", JSONObject().put("copies", copies).put("codes", JSONArray())) { answer ->
+            val got = answer.getJSONArray("copies").objects()
+            val out = mutableListOf<Brought>()
+            for (half in asked) {
+                val copy = got.firstOrNull { it.stringOrNull("id") == half.id } ?: continue
+                val other = copy.stringOrNull("half")?.let { fromBase64Url(it, Format.KEY_BYTES) } ?: continue
+                val sealed = copy.stringOrNull("sealed") ?: continue
+                // Every field but half B and the seal is the half's own, from the person's cloud: the server can't say which
+                // copy this is, and the key's id, which comes from the key, says that it is the one the half was made for.
+                val root = Format.openWithHalves(sealed, half.personal, other, place(half.keyId, half.id, half.version)) ?: continue
+                if (Format.keyId(root, userId) == half.keyId && out.none { it.id == half.keyId }) out += Brought(half.keyId, root)
             }
+            out
         }
-        val held = local.held ?: throw DirectKeysException("no_key")
-        return Opened.Open(held, how, checked = now != null, personal = personal, code = status?.let { it.key?.code != null }, older = local.older)
     }
 
-    private suspend fun decide(before: Local, status: Status, create: Boolean, adopt: ByteArray?): Opened {
+    private suspend fun asked(create: Boolean, adopt: Brought?): Opened {
+        val work: Work = { local, status -> decide(local, status, create, adopt) }
+        return opening(inHand = true, work = work, again = work)
+    }
+
+    /** What this phone has and the server says, as they are: for when another phone changed the account in between. */
+    private val asIs: Work = { local, status -> decide(local, status, create = false, adopt = null) }
+
+    private suspend fun decide(before: Local, status: Status, create: Boolean, adopt: Brought?): Opened {
         var local = before
-        val mine = local.held
-        val root = mine?.root ?: adopt
-        val found = halves(status)
         val key = status.key
-        val here = when {
-            root == null -> Rules.Here.NONE
-            key != null && isRoot(root, key) -> Rules.Here.SAME
-            else -> Rules.Here.OTHER
+        val using = local.held
+        if (using != null && local.forgotten(status)) {
+            if (adopt != null && local.root(adopt.id) == null) local = save(local.with(adopt.id, adopt.root))
+            return Opened.Open(
+                using, Opened.How.HERE, checked = false, problem = BEHIND, personal = if (cloud == null) Opened.Personal.NONE else Opened.Personal.UNKNOWN, personalProblem = null,
+                code = null, older = olderOf(local, status, null),
+            )
         }
-        // The account went on to a key this phone doesn't have: from now on the one here is an earlier one, whatever comes next.
-        if (mine != null && key != null && here == Rules.Here.OTHER) local = save(local.copy(current = null))
-        val how = if (mine == null) Opened.How.ADOPTED else Opened.How.HERE
+        // The account's key may be an earlier one here: another phone took it back, or the server was another for a while.
+        if (key != null && local.current != key.keyId) local.root(key.keyId)?.let { local = save(local.using(key.keyId, it)) }
+        var mine = local.held
+        // The account went on to another key: from now on the one here is an earlier one, whatever comes next. The other may
+        // be the one the app brings.
+        if (mine != null && key != null && mine.id != key.keyId) {
+            local = save(local.copy(current = null))
+            if (adopt?.id == key.keyId) mine = null
+        }
+        val found = halves(status)
+        // The app's own key is the first of an account that has none; not of one whose cloud says that it had another.
+        val strange = (found.seen as? Rules.Halves.Read)?.let { it.damaged > 0 } == true || found.halves.any { it.keyId != adopt?.id }
+        val own = mine?.let { Brought(it.id, it.root) } ?: adopt?.takeIf { key != null || !strange }
+        // And when the account has another, the app's stays here, among the older ones.
+        if (adopt != null && adopt.id != (key?.keyId ?: own?.id) && local.root(adopt.id) == null) local = save(local.with(adopt.id, adopt.root))
+        val here = if (own == null) Rules.Here.NONE else if (own.id == key?.keyId) Rules.Here.SAME else Rules.Here.OTHER
         return when (val next = Rules.step(here, if (key == null) Rules.Account.NONE else Rules.Account.KEY, found.seen, create)) {
             is Rules.Step.Use -> {
-                if (local.current != key!!.keyId) local = save(local.with(key.keyId, root!!).copy(current = key.keyId))
-                ready(local, status, how, found)
+                if (local.current != own!!.id) local = save(local.using(own.id, own.root))
+                ready(local, status, if (mine == null) Opened.How.ADOPTED else Opened.How.HERE, found)
             }
             Rules.Step.Publish -> {
-                // The server lost it, or the app brings one. A key that had an id keeps it: what it sealed names it.
-                val made = makeKey(local, status, mine?.id ?: Format.newId(), root!!, brought = true, replaces = null)
-                ready(made.local, made.status, how)
+                // The server lost it, and is told so to the app; or the app brings one.
+                val made = makeKey(local, status, own!!.root, brought = true, replaces = null)
+                if (mine == null) ready(made.local, made.status, Opened.How.ADOPTED) else ready(made.local, made.status, Opened.How.HERE, problem = BEHIND)
             }
             Rules.Step.Create -> {
-                val made = makeKey(local, status, Format.newId(), Format.random(Format.KEY_BYTES), brought = false, replaces = null)
+                val made = makeKey(local, status, Format.random(Format.KEY_BYTES), brought = false, replaces = null)
                 ready(made.local, made.status, Opened.How.CREATED)
             }
-            Rules.Step.Empty -> Opened.Empty
+            Rules.Step.Empty -> Opened.Empty(olderOf(local, status, found))
             is Rules.Step.Release -> {
                 // The account's own first; those of keys given up come along if there is room.
-                val opened = release(status, found.fitting.sortedBy { it.id !in next.copies })
-                for ((id, bytes) in opened) local = local.with(id, bytes)
-                if (key!!.keyId in opened) {
-                    ready(save(local.copy(current = key.keyId)), status, Opened.How.RESTORED, found)
-                } else {
-                    if (opened.isNotEmpty()) save(local)
-                    Opened.Locked(LockedReason.MISMATCH, key.code != null, local.older)
-                }
+                val (its, others) = found.fitting.partition { it.id in next.copies }
+                val opened = release(its + others.filter { local.root(it.keyId) == null })
+                for (one in opened) local = local.with(one.id, one.root)
+                if (opened.any { it.id == key?.keyId }) return ready(save(local.copy(current = key?.keyId)), status, Opened.How.RESTORED, found)
+                if (opened.isNotEmpty()) save(local)
+                locked(local, status, found, LockedReason.MISMATCH)
             }
-            is Rules.Step.Locked -> Opened.Locked(next.why, key?.code != null, local.older)
-            // Only when the server can't be read, and it was.
-            Rules.Step.Wait -> throw DirectKeysException("offline")
+            is Rules.Step.Locked -> locked(local, status, found, next.why)
+            // The server was read, so it is another phone making the account's first key: there will be one in a moment.
+            Rules.Step.Wait -> throw DirectKeysException("under_way", passing = true)
         }
     }
 
@@ -611,45 +777,37 @@ class DirectKeys internal constructor(
         val keys = status.keys.mapNotNull { key -> key.code?.let { key to place(key.keyId, it.id, it.version) } }.take(MAX_ASKED)
         if (keys.isEmpty()) throw DirectKeysException("no_code", message = "the account has no recovery code")
         val codes = JSONArray(keys.map { (key, at) -> JSONObject().put("id", at.id).put("proof", Format.codeProof(symbols, userId, key.keyId, at.id).base64Url()) })
-        val given = post("/release", JSONObject().put("copies", JSONArray()).put("codes", codes)) { it.getJSONArray("codes").objects() }
+        val sealed = post("/release", JSONObject().put("copies", JSONArray()).put("codes", codes)) { answer ->
+            answer.getJSONArray("codes").objects().associate { it.getString("id") to it.stringOrNull("sealed") }
+        }
         val opened = mutableListOf<String>()
         for ((key, at) in keys) {
-            val sealed = given.firstOrNull { it.stringOrNull("id") == at.id }?.stringOrNull("sealed") ?: continue
-            val root = Format.openWithCode(sealed, symbols, at) ?: continue
-            if (!isRoot(root, key)) continue
+            val root = sealed[at.id]?.let { Format.openWithCode(it, symbols, at) } ?: continue
+            if (Format.keyId(root, userId) != key.keyId) continue
             opened += key.keyId
             local = local.with(key.keyId, root)
         }
         if (opened.isEmpty()) throw DirectKeysException("code_wrong", message = "no key of the account opens with this code")
         val own = status.key?.keyId?.takeIf { it in opened }
-        // The code of a key given up opens that one, kept beside; the account's own is still to be opened another way.
-        return if (own != null) ready(save(local.copy(current = own)), status, Opened.How.CODE) else decide(save(local), status, create = false, adopt = null)
-    }
-
-    private suspend fun startOver(key: RootKey?, root: ByteArray, local: Local, status: Status, asIs: Work): Opened {
-        val current = status.key
-        if (key != null && current != null) {
-            if (isRoot(root, current)) return asIs(save(local.with(current.keyId, root).copy(current = current.keyId)), status)
-            if (status.givenUp.any { it.keyId == key.id }) {
-                val body = JSONObject().put("keyId", key.id).put("proof", proof(root, key.id)).put("copy", JSONObject.NULL).put("replaces", current.keyId)
-                val after = post("/key", body) { checked(statusOf(it.getJSONObject("status"))) }
-                return ready(save(local.with(key.id, root).copy(current = key.id)), after, Opened.How.HERE)
-            }
-        }
-        val made = makeKey(local, status, Format.newId(), root, brought = key != null, replaces = current?.keyId)
-        return ready(made.local, made.status, if (key == null) Opened.How.CREATED else Opened.How.ADOPTED)
+        // The code of a key given up opens that one, kept among the older; the account's own is still to be opened another way.
+        return if (own != null) ready(save(local.copy(current = own)), status, Opened.How.CODE) else asIs(save(local), status)
     }
 
     /**
      * Runs [work] with what this phone has and what the server says, and turns what can't be done now into a state. When
      * another phone changes the account in between, [again] runs over what that left. With [inHand], a server that can't
-     * be read leaves the key this phone has, unchecked.
+     * be read, or a session that ended, leaves the key this phone has, unchecked.
      */
     private suspend fun opening(inHand: Boolean, work: Work, again: Work): Opened = alone {
         try {
             tried(work, again)
         } catch (e: DirectKeysException) {
-            if (e.reason == "reauth_needed") Opened.SignIn(load().older) else if (e.passing) later(e, inHand) else throw e
+            when {
+                e.reason == "storage_failed" -> throw e
+                e.reason == "reauth_needed" -> Opened.SignIn(olderOf(load(), null, null))
+                e.passing || e.reason == "unauthorized" -> later(e, inHand)
+                else -> throw e
+            }
         }
     }
 
@@ -673,7 +831,9 @@ class DirectKeys internal constructor(
         val local = load()
         val here = if (inHand && local.held != null) Rules.Here.OTHER else Rules.Here.NONE
         val next = Rules.step(here, Rules.Account.UNKNOWN, Rules.Halves.Unreadable, create = false)
-        return if (next is Rules.Step.Use) ready(local, null, Opened.How.HERE) else Opened.Later(e.reason, e.retryAfter, local.older)
+        if (next is Rules.Step.Use) return ready(local, null, Opened.How.HERE, problem = e.reason)
+        val older = olderOf(local, null, null)
+        return if (e.reason == "unauthorized") Opened.SignIn(older) else Opened.Later(e.reason, e.retryAfter, older)
     }
 
     private data class Rooted(val local: Local, val status: Status, val key: Status.Key, val root: ByteArray)
@@ -681,13 +841,24 @@ class DirectKeys internal constructor(
     /** For what needs the account's key on this phone: it, and the server's status. */
     private suspend fun withRoot(): Rooted {
         val (local, status) = settle(Known(load(), look()))
-        val root = local.held?.root
         val key = status.key
-        if (root == null || key == null || !isRoot(root, key)) throw DirectKeysException("no_key", message = "this phone doesn't have the account's key: open() first")
+        val root = key?.let { local.root(it.keyId) }
+        if (root == null || local.current != key.keyId) throw DirectKeysException("no_key", message = "this phone doesn't have the account's key: open() first")
         return Rooted(local, status, key, root)
     }
 
     companion object {
+        private val locks = HashMap<Any, WeakReference<Mutex>>()
+
+        /**
+         * One for each store in this process: a screen made again makes another of these for the same account, and what one is
+         * about to write has to be what it read.
+         */
+        internal fun lockOf(device: DeviceStore): Mutex = synchronized(locks) {
+            val place: Any = (device as? KeystoreDeviceStore)?.path ?: System.identityHashCode(device)
+            locks[place]?.get() ?: Mutex().also { locks[place] = WeakReference(it) }
+        }
+
         /**
          * What is wrong with a recovery code as typed, before restoring with it: `code_incomplete` (keep the button off),
          * `code_symbol`, `code_typo`, or null when it is a code. Nobody is asked.
@@ -705,10 +876,15 @@ class DirectKeys internal constructor(
         /** What one release may ask for. */
         private const val MAX_ASKED = 8
 
+        private const val DAY_MS = 86_400_000L
+
+        /** The server says less than this phone has seen it say. */
+        private const val BEHIND = "behind"
+
         /** Answers after which what was sent is not there, and won't be: the server looked, and said no. */
         private val REFUSED = setOf("conflict", "wrong_proof", "too_many_copies", "too_many_keys", "last_way", "gone", "bad_request", "reauth_needed")
 
-        /** What the server says that a phone with the key must hear too. Any other failure to read it leaves the key it has. */
+        /** What the server says of the account or of the session, rather than of itself: never taken for a failure to read it. */
         private val STOPS = setOf("unauthorized", "gone", "other_user")
     }
 }

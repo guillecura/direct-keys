@@ -13,8 +13,8 @@ import { installSkill } from "./skill.ts";
 
 const HELP = `direct-keys sql [--prefix keys_]
   Prints the Postgres tables the server uses. It makes them itself on its first use: this is for a project that runs
-  its own migrations, or a server whose role can't create tables. PREFIX may name a schema (private.keys_). Safe to
-  run again.
+  its own migrations, or a server whose role can't create tables, which then needs a policy of its own on the three
+  (row level security is on). PREFIX may name a schema (private.keys_). Safe to run again.
 
 direct-keys skill [--dir DIR]
   Copies the skill for coding agents (how to set direct-keys up, and what never to do with a key) into

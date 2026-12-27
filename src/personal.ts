@@ -27,10 +27,16 @@ export interface PersonalStore {
   remove(account: string, id: string): Promise<void>;
 }
 
-/** A place that couldn't be used: `unavailable` (not on this device, no network), `refused` (the person said no), `full`, `failed`. */
+/**
+ * Why a place couldn't be used, which `open()` passes on to the app (`personalProblem`): `unavailable` (not on this
+ * device, no network, nobody signed in to it), `refused` (the person said no, or wasn't asked yet), `terms` (its terms
+ * have to be accepted), `unsupported` (not in the person's country), `full`, `failed`.
+ */
+export type PersonalProblem = "unavailable" | "refused" | "terms" | "unsupported" | "full" | "failed";
+
 export class PersonalStoreError extends Error {
-  readonly reason: "unavailable" | "refused" | "full" | "failed";
-  constructor(reason: "unavailable" | "refused" | "full" | "failed", message?: string, options?: ErrorOptions) {
+  readonly reason: PersonalProblem;
+  constructor(reason: PersonalProblem, message?: string, options?: ErrorOptions) {
     super(message ?? reason, options);
     this.name = "PersonalStoreError";
     this.reason = reason;

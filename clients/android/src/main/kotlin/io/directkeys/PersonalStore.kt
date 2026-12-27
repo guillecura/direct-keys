@@ -32,7 +32,7 @@ interface PersonalStore {
     suspend fun remove(account: String, id: String)
 }
 
-/** A place that couldn't be used, and why. */
+/** A place that couldn't be used, and why: the app hears it as `personalProblem`. */
 class PersonalStoreException(val reason: Reason, message: String, cause: Throwable? = null) : Exception(message, cause) {
     enum class Reason {
         /** Not on this phone, or not now: no Google or Huawei services, no network, nobody signed in to it. */
@@ -41,9 +41,24 @@ class PersonalStoreException(val reason: Reason, message: String, cause: Throwab
         /** The person said no, or hasn't been asked. */
         REFUSED,
 
+        /** The cloud has terms of its own that the person hasn't accepted (`HuaweiDrive.agreement`). */
+        TERMS,
+
+        /** It isn't offered in the person's country. */
+        UNSUPPORTED,
+
         /** There is no room for another entry. */
         FULL,
         FAILED,
+
+        /** It didn't answer in the time it is waited for. */
+        TIMEOUT,
+
+        /** It took the half and doesn't show it yet: it is looked for again at the next start. */
+        PENDING,
+
+        /** The cloud did its part, and the server took no copy: it couldn't be reached, or it refused. */
+        SERVER,
     }
 }
 
