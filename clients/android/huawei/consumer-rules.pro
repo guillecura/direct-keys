@@ -1,0 +1,13 @@
+# Huawei's own list, from its guide to Drive Kit (Accessing Drive Kit, Configuring Obfuscation Scripts).
+-ignorewarnings
+-keepattributes *Annotation*
+-keepattributes Exceptions
+-keepattributes InnerClasses
+-keepattributes Signature
+-keepattributes SourceFile,LineNumberTable
+-keep class com.huawei.hianalytics.**{*;}
+-keep class com.huawei.updatesdk.**{*;}
+-keep class com.huawei.hms.**{*;}
+-keep class com.huawei.cloud.services.drive.**{*;}
+-keep class com.huawei.cloud.base.** {*;}
+-keep class com.huawei.cloud.client.** {*;}
