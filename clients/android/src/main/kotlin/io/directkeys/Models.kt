@@ -10,6 +10,11 @@ class RootKey internal constructor(
     val id: String,
     internal val root: ByteArray,
 ) {
+    /** The app's own key, 32 random bytes, to start over with (`DirectKeys.startOver`). */
+    constructor(bytes: ByteArray) : this("", bytes.copyOf()) {
+        require(bytes.size == Format.KEY_BYTES) { "a root key is 32 bytes" }
+    }
+
     /** The 32 bytes. An app that brought its own key (`adopt`) uses them as they are; a new one takes [derive]. */
     val bytes: ByteArray get() = root.copyOf()
 

@@ -315,6 +315,17 @@ final class ClientTests: XCTestCase {
         }
     }
 
+    func testAKeyPlantedWithThePersonsSessionGivesWayToTheAppsOwn() async throws {
+        let planted = try opened(try await device(MemoryPersonalStore()).open())
+        let legacy = Format.random(32)
+        let phone = device(MemoryPersonalStore())
+        guard case .locked = try await phone.open(adopt: legacy) else { return XCTFail("a planted key was taken for the app's") }
+        let own = try opened(try await phone.startOver(with: RootKey(bytes: legacy)))
+        XCTAssertEqual(own.how, .adopted)
+        XCTAssertEqual(own.key.bytes, legacy)
+        XCTAssertNotEqual(own.key.id, planted.key.id)
+    }
+
     func testAnAnswerThatNeverComesIsFoundOutAtTheNextStart() async throws {
         let (cloud, store) = (MemoryPersonalStore(), MemoryDeviceStore())
         try await server.control("POST", "lose")

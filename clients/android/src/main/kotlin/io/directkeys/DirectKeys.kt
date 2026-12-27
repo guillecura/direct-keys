@@ -144,7 +144,7 @@ class DirectKeys internal constructor(
     /**
      * Another key for the account, when this one can't be opened any more. What it sealed stays sealed: ask first. The
      * server keeps the key given up for 30 days. With a [key] this phone still has (`older`), that one is the account's
-     * again.
+     * again; with the app's own (`RootKey(bytes)`), that one is.
      */
     suspend fun startOver(key: RootKey? = null): Opened {
         val root = key?.root ?: Format.random(Format.KEY_BYTES)
@@ -432,7 +432,7 @@ class DirectKeys internal constructor(
         var attempt = 1
         while (true) {
             val key = status.key
-            if (key?.keyId != keyId) throw DirectKeysException("conflict", 409)
+            if (key == null || key.keyId != keyId) throw DirectKeysException("conflict", 409)
             val making = Making.Copy(keyId, newCopy(root, keyId, key.version + 1, status.now, to), end, atOnce)
             local = save(local.copy(making = making))
             try {

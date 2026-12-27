@@ -326,6 +326,13 @@ function suite(name: string, make: () => KeyStore) {
       assert.deepEqual([r.status, (await r.json()).error], [410, "gone"]);
     }
     assert.equal(await w.server.deleteUser(ANA), false, "nothing left to destroy");
+    // The same id signed up again: a new account, that very minute. The old one's sessions are still nobody's.
+    w.clock.now += MINUTE;
+    const again = await made();
+    assert.equal((await w.send(ana(w.clock.now), "GET", "")).status, 200);
+    assert.equal((await w.send(ana(w.clock.now), "POST", "/key", { keyId: again.keyId, proof: again.proof })).status, 200);
+    assert.equal((await w.server.status(ANA)).key!.keyId, again.keyId);
+    await w.server.deleteUser(ANA);
     w.clock.now += DAY;
     assert.equal(await w.server.prune(), 1);
     assert.equal(await w.store.read(ANA), null, "a day later not even the note that it was deleted");

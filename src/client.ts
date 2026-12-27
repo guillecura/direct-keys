@@ -175,9 +175,9 @@ export interface Keys {
   /**
    * Another key for the account, when this one can't be opened any more. What it sealed stays sealed: ask first. The
    * server keeps the key given up for 30 days. With a key this device still has (`older`), that one is the account's
-   * again.
+   * again; with the app's own 32 random bytes, those are.
    */
-  startOver(key?: RootKey): Promise<Opened>;
+  startOver(key?: { id?: string; bytes: Uint8Array }): Promise<Opened>;
   /** The keys given up whose half has turned up in this cloud, opened: they come in `older` from then on. */
   openOlder(): Promise<RootKey[]>;
   /** What the server has: the copies and where their halves are, the recovery code's date. */
@@ -742,9 +742,11 @@ export function createKeys(o: KeysOptions): Keys {
       const asIs = (l: Local, s: Status) => decide(l, s, { create: false, adopt: null });
       return opening(async (l, s) => {
         if (key && s.key && (await isRoot(root, s.key))) return asIs(await save({ ...withKey(l, s.key.keyId, root), current: s.key.keyId }), s);
-        if (key && s.key && s.givenUp.some((k) => k.keyId === key.id)) {
-          const answer = await call("POST", "/key", { keyId: key.id, proof: await proofOf(root, key.id), copy: null, code: null, replaces: s.key.keyId });
-          return ready(await save({ ...withKey(l, key.id, root), current: key.id }), checked(answer.status), "here");
+        const back = key && s.givenUp.find((k) => k.keyId === key.id);
+        if (back && s.key) {
+          const id = back.keyId;
+          const answer = await call("POST", "/key", { keyId: id, proof: await proofOf(root, id), copy: null, code: null, replaces: s.key.keyId });
+          return ready(await save({ ...withKey(l, id, root), current: id }), checked(answer.status), "here");
         }
         const made = await makeKey(l, s, { id: newId(), root, brought: !!key, replaces: s.key?.keyId ?? null });
         return ready(made.local, made.status, key ? "adopted" : "created");

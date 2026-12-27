@@ -51,7 +51,8 @@
     "./client": {
       "types": "./dist/client.d.ts",
       "default": "./dist/client.js"
-    }
+    },
+    "./vectors/v1.json": "./vectors/v1.json"
   },
   "files": [
     "dist",

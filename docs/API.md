@@ -108,7 +108,7 @@ Takes the place of the code there was, at once. Answers `{ "status": … }`.
 | 409 | `conflict` | The account's key or its version isn't the one named: read the status again |
 | 409 | `too_many_copies`, `too_many_keys` | Twice `maxCopies` copies, or five keys given up, still waiting to go |
 | 409 | `last_way` | It would leave the key with no copy and no code |
-| 410 | `gone` | The account was deleted, less than a day ago |
+| 410 | `gone` | The account was deleted, less than a day ago, and this session is from before |
 | 413 | `too_large` | A body over 16 KB |
 | 415 | `json_only` | |
 | 429 | `rate_limited` | With `Retry-After`, in seconds |

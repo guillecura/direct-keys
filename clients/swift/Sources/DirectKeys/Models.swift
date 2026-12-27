@@ -7,6 +7,17 @@ public struct RootKey: Identifiable, Sendable {
     public let id: String
     let root: Data
 
+    init(id: String, root: Data) {
+        self.id = id
+        self.root = root
+    }
+
+    /// The app's own key, 32 random bytes, to start over with (`startOver(with:)`).
+    public init(bytes: Data) {
+        precondition(bytes.count == Format.keyBytes, "a root key is 32 bytes")
+        self.init(id: "", root: bytes)
+    }
+
     /// The 32 bytes. An app that brought its own key (`adopt`) uses them as they are; a new one takes `derive`.
     public var bytes: Data { root }
 

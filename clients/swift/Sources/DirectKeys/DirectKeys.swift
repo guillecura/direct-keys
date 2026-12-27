@@ -122,7 +122,7 @@ public actor DirectKeys {
 
     /// Another key for the account, when this one can't be opened any more. What it sealed stays sealed: ask first. The
     /// server keeps the key given up for 30 days. With a key this device still has (`older`), that one is the account's
-    /// again.
+    /// again; with the app's own (`RootKey(bytes:)`), that one is.
     @discardableResult
     public func startOver(with key: RootKey? = nil) async throws -> Opened {
         let root = key?.root ?? Format.random(Format.keyBytes)

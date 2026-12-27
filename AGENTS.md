@@ -30,7 +30,7 @@ changes, its table of what has been tried included. `docs/API.md` is the HTTP co
   power at each operation have to keep passing.
 - The schema only grows: a change is a new entry at the end of `MIGRATIONS`, never an edit to one that shipped.
 - Never log, print or commit a key, a half, a proof or a code; tests use made-up ones.
-- Say what it doesn't protect from as plainly as what it does. No word like "unbreakable".
+- Say what it doesn't protect from as plainly as what it does, and boast of nothing.
 
 ## Check
 

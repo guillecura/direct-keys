@@ -105,9 +105,10 @@ export interface KeyServer {
   /** What the server has of a person, as the API's status says it: no halves. */
   status(userId: string): Promise<Status>;
   /**
-   * The account is being deleted: destroys half B and everything else kept of the person, so what is left in their
-   * cloud opens nothing. Call it from the app's own deletion. For a day after, nothing is taken for that id (a device
-   * whose token outlived the account would put its key back). False when there was nothing.
+   * The account was deleted: destroys half B and everything else kept of the person, so what is left in their cloud
+   * opens nothing. Call it once the account is gone, never before: a deletion that failed would leave a person without
+   * it. For a day after, nothing is taken from sessions that began before this (a device whose token outlived the account
+   * would put its key back). False when there was nothing.
    */
   deleteUser(userId: string): Promise<boolean>;
   /** Destroys what is past its wait, and spent counters. Once an hour or a day; answers how many records it changed. */
@@ -313,15 +314,24 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
   /** Signed in lately. A minute ahead is a clock that is off; more isn't a time anybody signed in at. */
   const fresh = (signedInAt: number, now: number) => signedInAt <= now + 60_000 && now - signedInAt <= freshMs;
 
+  /**
+   * A person's record as this session finds it: without what is past its end, and without the note that the account was
+   * deleted when they signed in after that (the same id, a new account). The note is for sessions from before.
+   */
+  const asSeen = (found: { record: KeyRecord } | null, who: { signedInAt: number }, now: number): KeyRecord => {
+    const r = swept(found?.record ?? emptyRecord(), now);
+    return r.deletedAt !== null && who.signedInAt > r.deletedAt ? emptyRecord() : r;
+  };
+
   /** One change to a person's record, tried again over whatever another request wrote first. */
-  const edit = async (userId: string, now: number, change: (r: KeyRecord) => Change): Promise<{ ok: true; before: KeyRecord; record: KeyRecord } | { ok: false; reason: Failure }> => {
+  const edit = async (who: { userId: string; signedInAt: number }, now: number, change: (r: KeyRecord) => Change): Promise<{ ok: true; before: KeyRecord; record: KeyRecord } | { ok: false; reason: Failure }> => {
     for (let i = 0; i < TRIES; i += 1) {
-      const found = await o.store.read(userId);
-      const before = swept(found?.record ?? emptyRecord(), now);
+      const found = await o.store.read(who.userId);
+      const before = asSeen(found, who, now);
       const next = change(before);
       if (!next.ok) return next;
       if (!next.record) return { ok: true, before, record: before };
-      if (await o.store.write(userId, next.record, found?.rev ?? null)) return { ok: true, before, record: next.record };
+      if (await o.store.write(who.userId, next.record, found?.rev ?? null)) return { ok: true, before, record: next.record };
     }
     return { ok: false, reason: "busy" };
   };
@@ -344,7 +354,7 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
     const { userId } = who;
 
     if (route === "GET /") {
-      const record = swept((await o.store.read(userId))?.record ?? emptyRecord(), now);
+      const record = asSeen(await o.store.read(userId), who, now);
       return record.deletedAt === null ? json(req, 200, describe(userId, record, now)) : fail("gone");
     }
 
@@ -379,7 +389,7 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
       let counted = false;
       for (let i = 0; i < TRIES; i += 1) {
         const found = await o.store.read(userId);
-        const record = swept(found?.record ?? emptyRecord(), now);
+        const record = asSeen(found, who, now);
         const got = matching(record, { copies, codes });
         if (!found || !got.keyId) {
           const late = await refused("no_match");
@@ -419,7 +429,7 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
         await tell(route, { type: "refused", userId, at: now, reason: "reauth_needed" }, req);
         return fail("reauth_needed");
       }
-      const r = await edit(userId, now, (record) => setKey(record, { keyId, check, copy, code, replaces }, terms(now)));
+      const r = await edit(who, now, (record) => setKey(record, { keyId, check, copy, code, replaces }, terms(now)));
       if (!r.ok) return fail(r.reason);
       if (r.record !== r.before) {
         const type = !replaces ? "created" : r.before.keys.some((k) => k.keyId === keyId) ? "taken_back" : "replaced";
@@ -436,7 +446,7 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
       const end = b.end === "all" ? "all" : (b.end ?? []);
       const when = b.when ?? "later";
       if (copy === false || (end !== "all" && !(Array.isArray(end) && end.length <= 64 && end.every(isId))) || (when !== "later" && when !== "now")) return fail("bad_request");
-      const r = await edit(userId, now, (record) => changeCopies(record, { keyId, check, version, copy, end: end as string[] | "all", when }, terms(now)));
+      const r = await edit(who, now, (record) => changeCopies(record, { keyId, check, version, copy, end: end as string[] | "all", when }, terms(now)));
       if (!r.ok) {
         if (r.reason === "wrong_proof") await tell(route, { type: "refused", userId, at: now, keyId, reason: "wrong_proof" }, req);
         return fail(r.reason);
@@ -450,7 +460,7 @@ export function createKeyServer(o: KeyServerOptions): KeyServer {
 
     const code = await readNewCode(b.code);
     if (!code) return fail("bad_request");
-    const r = await edit(userId, now, (record) => changeCode(record, { keyId, check, version, code }, { now }));
+    const r = await edit(who, now, (record) => changeCode(record, { keyId, check, version, code }, { now }));
     if (!r.ok) {
       if (r.reason === "wrong_proof") await tell(route, { type: "refused", userId, at: now, keyId, reason: "wrong_proof" }, req);
       return fail(r.reason);

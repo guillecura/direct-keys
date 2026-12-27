@@ -21,8 +21,8 @@ the repository. Read "What it protects from, and what it doesn't" before promisi
    `direct-keys-huawei`; `direct-keys/client` in a browser, which opens the key with the code only.
 3. Call `open()` at each start and after each sign-in, and handle its five answers (`open`, `locked`, `sign-in`, `later`,
    `empty`). Show the recovery code (`newCode`, then `save` once the person says they wrote it down) to everybody.
-4. Call `server.deleteUser(id)` where the account is deleted, then `erase()` on the phone, and `server.prune()` from a
-   cron.
+4. Call `server.deleteUser(id)` once the account is deleted (never before), then `erase()` on the phone that asked for it,
+   and `server.prune()` from a cron. `gone` is what other phones of a deleted account hear: don't erase on it by yourself.
 
 ## Rules
 

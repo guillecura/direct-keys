@@ -182,7 +182,7 @@ An event never carries a half, a seal or a proof.
 
 ### Deleting an account
 
-`await server.deleteUser(userId)` from the app's own deletion destroys half B, the seals and the hashes: the half left in the person's cloud opens nothing. For a day after, nothing is taken for that id, because a phone whose token outlived the account would put its key back. Then the phone calls `keys.erase()`, which clears its own copy and the halves in the cloud.
+`await server.deleteUser(userId)`, once the account is gone, destroys half B, the seals and the hashes: the half left in the person's cloud opens nothing. For a day after, nothing is taken from a session that began before it, because a phone whose token outlived the account would put its key back; it hears `gone`. Then the phone that asked for the deletion calls `keys.erase()`, which clears its own copy and the halves in the cloud.
 
 On Postgres a trigger makes sure of it, however the account goes:
 
@@ -352,7 +352,7 @@ Offer it to everybody. Nothing can tell your app whether a person's cloud backup
 
 `open(adopt: key)` makes a 32-byte key the app has on the phone the account's root key, as it is: an AES key, an X25519 private key. **Only a random one**: what the server keeps to recognize the key would let it guess one that came from a password. The first phone puts it there; the others find it is the account's already, whatever the age of their session, because the server's status lets a phone check it by itself. Pass it at every start while there are phones that may have it, with `create` false for an account that you know has one somewhere.
 
-Then `key.bytes` is that key. New uses should take `key.derive("…")`.
+Then `key.bytes` is that key. New uses should take `key.derive("…")`. Any other way your app has to the key, a copy wrapped by a passkey say, ends in the same call. And if the account has another key that isn't the person's (a thief's, made with their session before they had one), `startOver` takes the app's own: `startOver(with: RootKey(bytes: key))`.
 
 ## What has been tried
 
@@ -361,7 +361,7 @@ Then `key.bytes` is that key. New uses should take `key.derive("…")`.
 | Part | |
 | --- | --- |
 | Server, format, TypeScript client | The tests here on Node 24 and, all but the command line's, on Deno 2.9: in memory and on Postgres (PGlite), with the attacks and the power cuts. `node:crypto` opens the vectors by itself, from docs/FORMAT.md. On Bun 1.3, one flow of the built package. Not run on Workers, nor on a real Supabase project |
-| Swift | `swift test` on a Mac: the shared vectors, and the client against the real server. The iCloud Keychain needs a signed app, so nobody has seen a half reach a second device yet |
+| Swift | `swift test` on a Mac, 23 tests: the shared vectors, and the client against the real server. A 24th, starting over with the app's own key, came after that run and has only been type-checked. The iCloud Keychain needs a signed app, so nobody has seen a half reach a second device yet |
 | Android | Written with its tests, against the libraries' own signatures. **Not compiled yet**, so its tests haven't run |
 | Block Store | Not tried on a phone |
 | HUAWEI Drive | Not tried on a phone |

@@ -58,7 +58,7 @@ export interface KeyRecord {
   v: 1;
   /** The account's key (`endsAt` null), and those given up that still wait. */
   keys: StoredKey[];
-  /** The account was deleted: nothing of it is left, and nothing is taken for it for a day (a token still alive). */
+  /** The account was deleted: nothing of it is left, and for a day nothing is taken from a session from before (a token still alive). */
   deletedAt: number | null;
 }
 

@@ -39,7 +39,7 @@ class DirectKeysTest {
 
     private var userId = UUID.randomUUID().toString()
 
-    private fun phone(
+    private fun device(
         cloud: MemoryPersonalStore? = MemoryPersonalStore(),
         store: MemoryDeviceStore = MemoryDeviceStore(),
         user: String = userId,
@@ -62,31 +62,31 @@ class DirectKeysTest {
     @Test fun theFirstPhoneMakesTheKeyAndANewOneHasItByItself() = runBlocking<Unit> {
         val cloud = MemoryPersonalStore("block-store")
         val store = MemoryDeviceStore()
-        val first = opened(phone(cloud, store).open())
+        val first = opened(device(cloud, store).open())
         assertEquals(Opened.How.CREATED, first.how)
         assertEquals(Opened.Personal.KEPT, first.personal)
         assertEquals(false, first.code)
-        val next = opened(phone(cloud).open())
+        val next = opened(device(cloud).open())
         assertEquals(Opened.How.RESTORED, next.how)
         assertEquals(first.key.id, next.key.id)
         assertArrayEquals(first.key.derive("documents"), next.key.derive("documents"))
         assertFalse(next.key.derive("documents").contentEquals(next.key.derive("notes")))
-        assertEquals(Opened.How.HERE, opened(phone(cloud, store).open()).how)
-        assertEquals(listOf("block-store"), phone(cloud, store).status().key!!.copies.map { it.place })
+        assertEquals(Opened.How.HERE, opened(device(cloud, store).open()).how)
+        assertEquals(listOf("block-store"), device(cloud, store).status().key!!.copies.map { it.place })
     }
 
     @Test fun anOldSessionIsAskedToSignInAgain() = runBlocking<Unit> {
         val cloud = MemoryPersonalStore()
-        opened(phone(cloud).open())
+        opened(device(cloud).open())
         val old = (System.currentTimeMillis() - 3_600_000).toString()
-        assertTrue(phone(cloud, signedInAt = old).open() is Opened.SignIn)
+        assertTrue(device(cloud, signedInAt = old).open() is Opened.SignIn)
     }
 
     @Test fun theRecoveryCodeOpensItWithTheCloudGone() = runBlocking<Unit> {
-        val phone = phone()
+        val phone = device()
         val first = opened(phone.open())
         val draft = phone.newCode()
-        val other = phone(MemoryPersonalStore("huawei-drive"))
+        val other = device(MemoryPersonalStore("huawei-drive"))
         assertEquals("shown isn't saved", "no_code", reason { other.restore(draft.code) })
         phone.save(draft)
         val locked = other.open() as Opened.Locked
@@ -99,7 +99,7 @@ class DirectKeysTest {
 
         val second = phone.newCode()
         phone.save(second)
-        val last = phone(cloud = null)
+        val last = device(cloud = null)
         assertEquals("the one before stopped working", "code_wrong", reason { last.restore(draft.code) })
         assertEquals("code_incomplete", reason { last.restore(second.code.dropLast(1)) })
         assertArrayEquals(first.key.bytes, opened(last.restore(second.code)).key.bytes)
@@ -107,7 +107,7 @@ class DirectKeysTest {
 
     @Test fun theCloudClearedGetsAnotherHalfAndADamagedOrForgedOneIsLeftAlone() = runBlocking<Unit> {
         val cloud = MemoryPersonalStore()
-        val phone = phone(cloud)
+        val phone = device(cloud)
         val first = opened(phone.open())
         cloud.clear()
         assertEquals(Opened.Personal.ADDED, opened(phone.open()).personal)
@@ -116,16 +116,16 @@ class DirectKeysTest {
         for ((text, why) in listOf(forged.take(50) to LockedReason.DAMAGED_HALF, forged to LockedReason.OTHER_HALF)) {
             cloud.clear()
             cloud.add(Format.accountTag("default", userId), PersonalEntry(real.id, text))
-            assertEquals(why, (phone(cloud).open() as Opened.Locked).why)
+            assertEquals(why, (device(cloud).open() as Opened.Locked).why)
             assertEquals(Opened.Personal.ADDED, opened(phone.open()).personal)
             assertTrue("left as it was", cloud.entries.any { it.text == text })
-            assertArrayEquals(first.key.bytes, opened(phone(cloud).open()).key.bytes)
+            assertArrayEquals(first.key.bytes, opened(device(cloud).open()).key.bytes)
         }
     }
 
     @Test fun rotatingChangesTheHalvesAndNotTheKey() = runBlocking<Unit> {
         val cloud = MemoryPersonalStore()
-        val phone = phone(cloud)
+        val phone = device(cloud)
         val first = opened(phone.open())
         val before = cloud.entries.single()
         phone.rotate()
@@ -133,13 +133,13 @@ class DirectKeysTest {
         phone.rotate(now = true)
         assertEquals(1, cloud.entries.size)
         val lagging = MemoryPersonalStore().apply { add(Format.accountTag("default", userId), before) }
-        assertEquals(LockedReason.OTHER_HALF, (phone(lagging).open() as Opened.Locked).why)
-        assertArrayEquals(first.key.bytes, opened(phone(cloud).open()).key.bytes)
+        assertEquals(LockedReason.OTHER_HALF, (device(lagging).open() as Opened.Locked).why)
+        assertArrayEquals(first.key.bytes, opened(device(cloud).open()).key.bytes)
     }
 
     @Test fun startingOverKeepsTheKeyGivenUpAndThePersonCanGoBack() = runBlocking<Unit> {
-        val phone = phone()
-        val next = phone(MemoryPersonalStore())
+        val phone = device()
+        val next = device(MemoryPersonalStore())
         val first = opened(phone.open())
         assertTrue(next.open() is Opened.Locked)
         val second = opened(next.startOver())
@@ -154,21 +154,21 @@ class DirectKeysTest {
 
     @Test fun twoPhonesAtOnceMakeOneKeyAndTheCallsOfOneAppWaitForEachOther() = runBlocking<Unit> {
         val cloud = MemoryPersonalStore()
-        val phones = List(2) { phone(cloud) }
+        val phones = List(2) { device(cloud) }
         val both = phones.map { async { opened(it.open()) } }.awaitAll()
         assertArrayEquals(both[0].key.bytes, both[1].key.bytes)
         assertEquals(setOf(Opened.How.CREATED, Opened.How.RESTORED), both.map { it.how }.toSet())
         List(3) { async { phones[0].rotate() } }.awaitAll()
-        assertArrayEquals(both[0].key.bytes, opened(phone(cloud).open()).key.bytes)
+        assertArrayEquals(both[0].key.bytes, opened(device(cloud).open()).key.bytes)
     }
 
     @Test fun theServerOutOfReachLeavesTheKeyInHand() = runBlocking<Unit> {
         val cloud = MemoryPersonalStore()
         val store = MemoryDeviceStore()
-        val first = opened(phone(cloud, store).open())
+        val first = opened(device(cloud, store).open())
         NodeServer.control("down?on=1")
         val (here, new) = try {
-            phone(cloud, store).open() to phone(cloud).open()
+            device(cloud, store).open() to device(cloud).open()
         } finally {
             NodeServer.control("down?on=0")
         }
@@ -180,31 +180,31 @@ class DirectKeysTest {
 
     @Test fun anotherPersonsSessionOrTheSameIdInUpperCaseStopsBeforeAnything() = runBlocking<Unit> {
         val cloud = MemoryPersonalStore()
-        for (user in listOf(userId.uppercase(), UUID.randomUUID().toString())) assertEquals("other_user", reason { phone(cloud, user = user).open() })
-        assertEquals("unauthorized", reason { phone(cloud, user = "").open() })
+        for (user in listOf(userId.uppercase(), UUID.randomUUID().toString())) assertEquals("other_user", reason { device(cloud, user = user).open() })
+        assertEquals("unauthorized", reason { device(cloud, user = "").open() })
         assertTrue(cloud.entries.isEmpty())
     }
 
     @Test fun anAppBringsItsOwnKey() = runBlocking<Unit> {
         val legacy = Format.random(32)
-        val first = opened(phone().open(adopt = legacy))
+        val first = opened(device().open(adopt = legacy))
         assertEquals(Opened.How.ADOPTED, first.how)
         assertArrayEquals(legacy, first.key.bytes)
         val old = (System.currentTimeMillis() - 90L * 86_400_000).toString()
-        val second = opened(phone(MemoryPersonalStore(), signedInAt = old).open(adopt = legacy))
+        val second = opened(device(MemoryPersonalStore(), signedInAt = old).open(adopt = legacy))
         assertEquals(Opened.How.ADOPTED, second.how)
         assertEquals(first.key.id, second.key.id)
         userId = UUID.randomUUID().toString()
-        assertEquals(Opened.Empty, phone().open(create = false))
+        assertEquals(Opened.Empty, device().open(create = false))
     }
 
     @Test fun aSignOutAndADeletedAccount() = runBlocking<Unit> {
         val cloud = MemoryPersonalStore()
         val store = MemoryDeviceStore()
-        val bare = phone(cloud = null, store = store)
+        val bare = device(cloud = null, store = store)
         opened(bare.open())
         assertFalse("it was the only one", bare.forget())
-        val phone = phone(cloud, store)
+        val phone = device(cloud, store)
         assertEquals(Opened.Personal.ADDED, opened(phone.open()).personal)
         assertTrue(phone.forget())
         assertNull(store.text)
@@ -227,14 +227,14 @@ class DirectKeysTest {
                 userId = UUID.randomUUID().toString()
                 val cloud = MemoryPersonalStore()
                 val store = MemoryDeviceStore()
-                val before = if (rotating) opened(phone(cloud, store).open()).key.bytes else null
+                val before = if (rotating) opened(device(cloud, store).open()).key.bytes else null
                 val power = Power(at)
-                val dying = phone(cloud, store, power = power)
+                val dying = device(cloud, store, power = power)
                 reason { if (rotating) dying.rotate() else dying.open() }
-                val phone = opened(phone(cloud, store).open())
+                val phone = opened(device(cloud, store).open())
                 if (before != null) assertArrayEquals("cut at $at", before, phone.key.bytes)
                 assertTrue("cut at $at", phone.personal == Opened.Personal.KEPT || phone.personal == Opened.Personal.ADDED)
-                assertArrayEquals("cut at $at", phone.key.bytes, opened(phone(cloud).open()).key.bytes)
+                assertArrayEquals("cut at $at", phone.key.bytes, opened(device(cloud).open()).key.bytes)
                 if (power.used < at) break
                 at += 1
             }
@@ -242,19 +242,30 @@ class DirectKeysTest {
         }
     }
 
+    @Test fun aKeyPlantedWithThePersonsSessionGivesWayToTheAppsOwn() = runBlocking<Unit> {
+        val planted = opened(device(MemoryPersonalStore()).open())
+        val legacy = Format.random(32)
+        val phone = device(MemoryPersonalStore())
+        assertTrue(phone.open(adopt = legacy) is Opened.Locked)
+        val own = opened(phone.startOver(RootKey(legacy)))
+        assertEquals(Opened.How.ADOPTED, own.how)
+        assertArrayEquals(legacy, own.key.bytes)
+        assertNotEquals(planted.key.id, own.key.id)
+    }
+
     @Test fun anAnswerThatNeverComesIsFoundOutAtTheNextStart() = runBlocking<Unit> {
         val cloud = MemoryPersonalStore()
         val store = MemoryDeviceStore()
         NodeServer.control("lose")
-        assertEquals("offline", (phone(cloud, store).open() as Opened.Later).reason)
-        val first = opened(phone(cloud, store).open())
+        assertEquals("offline", (device(cloud, store).open() as Opened.Later).reason)
+        val first = opened(device(cloud, store).open())
         assertEquals(1, cloud.entries.size)
         // A start over whose answer was lost: it happened, and the key it made is this phone's.
         NodeServer.control("lose")
-        assertTrue(phone(cloud, store).startOver() is Opened.Later)
-        val second = opened(phone(cloud, store).open())
+        assertTrue(device(cloud, store).startOver() is Opened.Later)
+        val second = opened(device(cloud, store).open())
         assertNotEquals(first.key.id, second.key.id)
         assertEquals(listOf(first.key.id), second.older.map { it.id })
-        assertArrayEquals(second.key.bytes, opened(phone(cloud).open()).key.bytes)
+        assertArrayEquals(second.key.bytes, opened(device(cloud).open()).key.bytes)
     }
 }

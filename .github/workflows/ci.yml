@@ -23,7 +23,7 @@ jobs:
         with: { deno-version: v2.x }
       - run: deno install --no-lock             # the tests' dev dependencies (PGlite), from package.json
       - run: deno check --no-lock src/index.ts src/postgres.ts src/client.ts
-      - run: deno test --no-lock --no-check --allow-all test/vectors.test.ts test/server.test.ts test/client.test.ts test/attacks.test.ts
+      - run: deno test --no-lock --no-check --allow-all test/vectors.test.ts test/server.test.ts test/client.test.ts test/attacks.test.ts test/postgres.test.ts
   swift:
     runs-on: macos-latest
     steps:

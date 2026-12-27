@@ -322,6 +322,20 @@ test("an app that has its own 32-byte key brings it: the first phone puts it the
   assert.equal((await w.server.status(LEO)).key, null);
 });
 
+test("a key somebody planted with the person's session, before they had one: the app's own takes its place", async () => {
+  const w = world();
+  const thief = w.device();
+  const planted = opened(await thief.keys.open());
+  const legacy = newKey();
+  const phone = w.device();
+  assert.equal((await phone.keys.open({ adopt: legacy })).state, "locked");
+  const r = opened(await phone.keys.startOver({ bytes: legacy }));
+  assert.deepEqual([r.how, Buffer.from(r.key.bytes)], ["adopted", Buffer.from(legacy)]);
+  assert.notEqual(r.key.id, planted.key.id);
+  assert.equal(await newPhone(w, phone), root(r));
+  assert.equal((await thief.keys.open()).state, "locked");
+});
+
 test("the server lost its table: a phone with the key puts it back under its own id, and with new halves", async () => {
   const [w, empty] = [world(), world()];
   const phone = w.device();
