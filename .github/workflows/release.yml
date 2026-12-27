@@ -1,0 +1,29 @@
+# A tag vX.Y.Z stages that version on npm. npm takes it from this workflow alone (trusted publishing: no token kept
+# anywhere, and only `npm stage publish` allowed), with provenance. A staged version isn't public yet: the owner
+# approves it on npmjs.com, or with `npm stage approve <id>` and 2FA. Swift Package Manager and JitPack read the tag
+# themselves.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+  id-token: write
+concurrency: { group: release }
+jobs:
+  npm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, registry-url: "https://registry.npmjs.org", cache: npm }
+      - run: npm install -g npm@11.21.3         # it has `npm stage`; pinned, not latest
+      - name: The tag is package.json's version
+        run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+      - run: npm ci
+      # prepublishOnly runs the typecheck, the tests and the build first (staging is a publish).
+      - name: Stage, unless this version is already on npm
+        run: |
+          V=$(node -p 'require("./package.json").version')
+          if npm view "direct-keys@$V" version >/dev/null 2>&1; then echo "direct-keys@$V is already on npm"; exit 0; fi
+          npm stage publish --provenance --access public
