@@ -1,0 +1,77 @@
+{
+  "name": "direct-keys",
+  "version": "0.1.0",
+  "description": "An end-to-end key that follows its person to a new phone by itself: the key is sealed by two random halves, one in the person's own cloud (iCloud Keychain, Google Block Store, HUAWEI Drive) and one on your server, handed back only to a session that signed in minutes ago; a recovery code opens it when a half is missing. The server on Node, Deno, Bun and Workers with Postgres (Supabase, Neon), zero dependencies, only the platforms' crypto. Clients for iOS (Swift), Android (Kotlin) and TypeScript.",
+  "keywords": [
+    "android",
+    "block-store",
+    "deno",
+    "e2ee",
+    "encryption",
+    "end-to-end-encryption",
+    "hkdf",
+    "huawei",
+    "icloud-keychain",
+    "ios",
+    "key-backup",
+    "key-management",
+    "kotlin",
+    "postgres",
+    "recovery-code",
+    "self-hosted",
+    "supabase",
+    "swift",
+    "webcrypto"
+  ],
+  "license": "MIT",
+  "author": "Guille Cura",
+  "homepage": "https://whitebear.io/en/oss/direct-keys",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/guillecura/direct-keys.git"
+  },
+  "bugs": "https://github.com/guillecura/direct-keys/issues",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.18"
+  },
+  "bin": {
+    "direct-keys": "dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./postgres": {
+      "types": "./dist/postgres.d.ts",
+      "default": "./dist/postgres.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "default": "./dist/client.js"
+    }
+  },
+  "files": [
+    "dist",
+    "vectors",
+    "README.md",
+    "LICENSE",
+    "skills"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "vectors": "node scripts/vectors.ts",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build",
+    "prepare": "npm run build",
+    "version": "node scripts/version.ts"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.3.14",
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  }
+}

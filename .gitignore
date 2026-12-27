@@ -1,0 +1,25 @@
+node_modules
+dist
+.wrangler
+.dev.vars
+.env
+.env.*
+*.db
+*.db-*
+coverage
+.DS_Store
+.build/
+.swiftpm/
+Package.resolved
+clients/android/.gradle/
+clients/android/build/
+clients/android/*/build/
+clients/android/.kotlin/
+clients/android/local.properties
+# Keys never belong here: a signing key, or an app's Huawei or Firebase config.
+*.p8
+*.jks
+*.keystore
+agconnect-services.json
+google-services.json
+GoogleService-Info.plist
