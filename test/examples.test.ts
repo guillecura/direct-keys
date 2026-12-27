@@ -50,17 +50,18 @@ test("Supabase: Auth saying no is nobody, and Auth being down isn't", async () =
 });
 
 test("Node: a request that isn't one gets a 400, a body nobody asked for isn't kept, and the process goes on", async () => {
-  const keys = createKeyServer({ store: memoryStore(), authorize: () => null, audit: null });
+  const keys = createKeyServer({ store: memoryStore(), authorize: (req) => (req.headers.get("authorization") ? { userId: ANA, signedInAt: Date.now() } : null), audit: null });
   const http = listen(0, (req) => (new URL(req.url).pathname === "/broken" ? Promise.reject(new Error("a handler's own")) : keys.fetch(req)), "127.0.0.1");
   const quiet = console.error;
   console.error = () => undefined;
   try {
     await new Promise((ok) => http.once("listening", ok));
     const { port } = http.address() as AddressInfo;
-    const raw = (text: string) => new Promise<string>((ok) => {
-      const s = connect(port, "127.0.0.1", () => s.write(text));
+    const raw = (text: string, then: "wait" | "end" | "reset" = "wait") => new Promise<string>((ok) => {
+      const s = connect(port, "127.0.0.1", () => s.write(text, () => { if (then === "end") s.end(); if (then === "reset") setTimeout(() => s.resetAndDestroy(), 20); }));
       let got = "";
       s.on("data", (d) => (got += d));
+      s.on("error", () => undefined);
       s.on("close", () => ok(got.split("\r\n")[0]!));
     });
     assert.equal(await raw("GET /keys HTTP/1.1\r\nHost: [\r\nConnection: close\r\n\r\n"), "HTTP/1.1 400 Bad Request");
@@ -68,6 +69,17 @@ test("Node: a request that isn't one gets a 400, a body nobody asked for isn't k
     assert.equal(await raw("GET /broken HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"), "HTTP/1.1 500 Internal Server Error");
     // 64 MB said, and none of it waited for: with no session the answer is there before the body is.
     assert.equal(await raw(`POST /keys/release HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${64 << 20}\r\nConnection: close\r\n\r\n{`), "HTTP/1.1 401 Unauthorized");
+    // From somebody signed in: a body cut short, in every way, or one that never comes.
+    const post = (rest: string) => `POST /keys/key HTTP/1.1\r\nHost: x\r\nAuthorization: x\r\nContent-Type: application/json\r\n${rest}`;
+    const cut = post('Content-Length: 1000\r\n\r\n{"a":');
+    assert.equal(await raw(cut, "end"), "HTTP/1.1 400 Bad Request");
+    assert.equal(await raw(cut, "reset"), "");
+    assert.equal(await raw(post('Transfer-Encoding: chunked\r\n\r\n5\r\n{"a":\r\nzz\r\n')), "HTTP/1.1 400 Bad Request");
+    assert.equal(await raw(post('Transfer-Encoding: chunked\r\n\r\n5\r\n{"a":\r\n'), "reset"), "");
+    assert.equal(await raw(post(`Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n8000\r\n${" ".repeat(0x8000)}\r\n`)), "HTTP/1.1 413 Payload Too Large");
+    // Gone before the answer, and a method that isn't for here: whatever they get, the process answers the next one.
+    await raw("GET /keys HTTP/1.1\r\nHost: x\r\nAuthorization: x\r\n\r\n", "reset");
+    await raw("CONNECT x:1 HTTP/1.1\r\nHost: x\r\n\r\n");
     const res = await fetch(`http://127.0.0.1:${port}/keys/release`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
     assert.deepEqual([res.status, await res.json()], [401, { error: "unauthorized" }]);
   } finally {
