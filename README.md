@@ -2,7 +2,7 @@
 
 **A key that follows its person to a new phone by itself, and that neither your server nor their cloud can open alone.** An app that encrypts what people keep in it, end to end, has one hard problem: the key has to outlive the phone. Here the phone makes a random key and seals it with two random halves. One goes to the person's own cloud (the iCloud Keychain, Google Block Store, HUAWEI Drive), the other to your server, which hands it back only to a session that signed in minutes ago, on a device that proves it holds the first. A new phone with both opens the key and asks for nothing; with one missing, a recovery code opens it.
 
-> **0.1.0 is not published, and no cryptographer has reviewed it.** Its tests pass in the three languages, on a computer; no half has reached a second phone yet. [What has been tried, and what hasn't](#what-has-been-tried) says which parts have run, and where.
+> **No cryptographer has reviewed 0.1.0.** Its tests pass in the three languages, on a computer; no half has reached a second phone yet. [What has been tried, and what hasn't](#what-has-been-tried) says which parts have run, and where.
 
 ```ts
 // The server: Deno, Node, Bun, Workers. Postgres keeps half B and the sealed keys; it can open none of them.
