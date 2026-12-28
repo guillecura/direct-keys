@@ -15,7 +15,7 @@ the repository. Read "What it protects from, and what it doesn't" before promisi
 
 1. The server: `createKeyServer({ store, authorize, audit })`, on the project's Postgres. `audit` writes in a table of the
    project's own (the README has its SQL): make it first, or no key is ever made.
-   - Supabase Edge Functions, Deno: `npm:direct-keys@0.1.0`, and `postgresJsStore` from `npm:direct-keys@0.1.0/postgres`.
+   - Supabase Edge Functions, Deno: `npm:direct-keys@1.0.0`, and `postgresJsStore` from `npm:direct-keys@1.0.0/postgres`.
    - Node, Bun: `direct-keys`, and `pgStore` from `direct-keys/postgres`.
    - The tables are made on the first use; `npx direct-keys sql` prints them for a project with its own migrations.
 2. The app: the Swift package `DirectKeys`; on Android, from JitPack, `com.github.guillecura.direct-keys:direct-keys` with

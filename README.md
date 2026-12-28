@@ -127,8 +127,8 @@ When it can't know `signedInAt`, say null: then nothing is ever handed over.
 ```ts
 // supabase/functions/keys/index.ts
 import postgres from "npm:postgres@3";
-import { createKeyServer } from "npm:direct-keys@0.1.0";
-import { postgresJsStore } from "npm:direct-keys@0.1.0/postgres";
+import { createKeyServer } from "npm:direct-keys@1.0.0";
+import { postgresJsStore } from "npm:direct-keys@1.0.0/postgres";
 
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false });
 const server = createKeyServer({ store: postgresJsStore(sql), authorize: session, audit });   // both: see the example
@@ -276,9 +276,9 @@ The half is a synchronizable Keychain item, and the root key one of this device 
 JitPack: `maven("https://jitpack.io")` in the repositories, then the client and the cloud the app uses:
 
 ```kotlin
-implementation("com.github.guillecura.direct-keys:direct-keys:v0.1.0")
-implementation("com.github.guillecura.direct-keys:direct-keys-blockstore:v0.1.0")   // phones with Google Play services
-implementation("com.github.guillecura.direct-keys:direct-keys-huawei:v0.1.0")       // Huawei's: below
+implementation("com.github.guillecura.direct-keys:direct-keys:v1.0.0")
+implementation("com.github.guillecura.direct-keys:direct-keys-blockstore:v1.0.0")   // phones with Google Play services
+implementation("com.github.guillecura.direct-keys:direct-keys-huawei:v1.0.0")       // Huawei's: below
 ```
 
 ```kotlin
@@ -444,7 +444,7 @@ If the account has another key, the app's own comes back in `older`, and stays o
 
 ## What has been tried
 
-0.1.0, on 27 December 2026:
+On 27 December 2026, for 0.1.0 and 1.0.0, which are the same code:
 
 | Part | |
 | --- | --- |

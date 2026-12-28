@@ -5,8 +5,8 @@
 // (keys_records, keys_limits), with row level security on and no policies: the Data API can't reach them. The table that
 // `audit` writes in is in ../../migrations.
 import postgres from "npm:postgres@3";
-import { createKeyServer, type Session } from "npm:direct-keys@0.1.0";
-import { postgresJsStore } from "npm:direct-keys@0.1.0/postgres";
+import { createKeyServer, type Session } from "npm:direct-keys@1.0.0";
+import { postgresJsStore } from "npm:direct-keys@1.0.0/postgres";
 
 // The pooler takes no prepared statements.
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false });

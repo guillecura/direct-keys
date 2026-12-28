@@ -1,6 +1,6 @@
 {
   "name": "direct-keys",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "An end-to-end key that follows its person to a new phone by itself: the key is sealed by two random halves, one in the person's own cloud (iCloud Keychain, Google Block Store, HUAWEI Drive) and one on your server, handed back only to a session that signed in minutes ago; a recovery code opens it when a half is missing. The server on Node, Deno, Bun and Workers with Postgres (Supabase, Neon), zero dependencies, only the platforms' crypto. Clients for iOS (Swift), Android (Kotlin) and TypeScript.",
   "keywords": [
     "android",
